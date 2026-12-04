@@ -6,7 +6,7 @@ VLESS header + HTTP GET for example.com in one masked binary frame.
 import socket, ssl, base64, os, struct, sys, uuid as uuidmod
 
 HOST = 'vercel-tokyo.allone.qzz.io'
-UUID = '65c599c0-de08-4739-ad7d-48091fb05b80'
+UUID = os.environ.get("VLESS_TEST_UUID", "<UUID>")  # 测试时填入节点 UUID（不要把真实 UUID 写进仓库）
 
 def build_vless(uuid_str):
     host = b'example.com'

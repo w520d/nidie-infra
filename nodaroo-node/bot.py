@@ -759,6 +759,24 @@ def fetch_axiuren(idx=0):
     return [("ax:" + img, title, img, ref) for (_g, title, img, ref) in items]
 
 
+def fetch_xiuren(idx=0):
+    """秀人网 xiuren.com 本站 (HTTP only, no HTTPS). Returns [(guid, title, image_url, referer)].
+
+    List http://xiuren.com/ -> album /<id>.html -> images (generic pattern).
+    NOTE: xiuren.com returns empty replies from datacenter IPs (tested 2026-12-04
+    from the assistant VM: HTTP 000 / exit 52). This fetcher tests whether the
+    Nodaroo container (Miami) can reach it. If it returns 0 items, the site
+    blocks the container too and this source should be dropped.
+    """
+    base = "http://xiuren.com/"
+    items, _total = _scrape_album_images(
+        base,
+        r'href="((?:https?://(?:www\.)?xiuren\.com)?/\d+\.html)"',
+        r'((?:https?:)?//[^"\'\s<>]+\.(?:jpg|jpeg|png|webp))',
+        idx, base)
+    return [("xr:" + img, title, img, ref) for (_g, title, img, ref) in items]
+
+
 def fetch_25384(brand="fanwai", idx=0):
     """尤物集 25384.cc (Xiuren sets, 10 free/set). Returns [(guid, title, image_url, referer)].
 
@@ -1512,6 +1530,17 @@ def build_pool(cfg, state):
     log("axiuren idx %d: %d items" % (int(state.get("ax_idx") or 0), len(items)))
     pool.extend(items[:8])
     state["ax_idx"] = int(state.get("ax_idx") or 0) + 1
+    save_state(state)
+    # 秀人网本站 xiuren.com (added 2026-12-04, user request; HTTP only).
+    # If it returns 0 items the site blocks the container too — drop it then.
+    try:
+        items = fetch_xiuren(int(state.get("xr_idx") or 0))
+    except Exception as exc:  # noqa: BLE001 - xiuren down must not stop the run
+        log("xiuren failed: %s" % exc)
+        items = []
+    log("xiuren idx %d: %d items" % (int(state.get("xr_idx") or 0), len(items)))
+    pool.extend(items[:8])
+    state["xr_idx"] = int(state.get("xr_idx") or 0) + 1
     save_state(state)
     for brand in cfg["y25384_brands"]:
         idx = int(state["y25384_idx"].get(brand) or 0)

@@ -1,0 +1,256 @@
+# -*- coding: utf-8 -*-
+"""按笔记成组推到 Telegram：一个笔记 = 一条消息（相册，最多10张）。
+推成功后立刻删除本地图片文件，不留缓存。
+已推过的笔记记在 .pushed.json，下次跳过。
+用法: python push_to_tg.py [一次推几个笔记，默认全部] [每组间隔秒，默认3]
+
+防重推（2026-12-04 用户要求：已推过的照片永不重推）：
+1. 路径去重（.pushed.json）：记下已推笔记的文件夹和图片路径，下次跳过。
+2. 内容去重（dHash，.pushed_hashes.json）：按图片内容算 64 位指纹，
+   同一张图（即使重新压缩/改尺寸）汉明距离 ≤5 即判为重复。
+   兜底场景：同一张图被重新下载到不同文件夹、或 .pushed.json 损坏/丢失。
+3. 先记后删：发出成功后，先把路径和指纹原子写入状态文件，再删本地图片。
+   即使删文件时进程被杀，下次也不会重推（只会留下孤儿文件，不会重复推送）。
+   状态文件原子写：先写临时文件再改名，避免中途被杀导致文件损坏。
+"""
+import json
+import os
+import sys
+import time
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+sys.path.insert(0, r"D:\xhs\deps")
+
+import requests
+
+try:
+    from PIL import Image
+except Exception:
+    Image = None
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+MEDIA = os.path.join(BASE, "datas", "media_datas")
+CFG = os.path.join(BASE, "tg_config.json")
+STATE = os.path.join(BASE, ".pushed.json")
+HASH_STATE = os.path.join(BASE, ".pushed_hashes.json")
+HASH_MAX = 50000  # 指纹上限，约 149 天的量；超了删最旧的
+
+with open(CFG, encoding="utf-8") as f:
+    cfg = json.load(f)
+TOKEN = cfg.get("token", "")
+CHAT_ID = cfg["chat_id"]
+RELAY_URL = cfg.get("relay_url", "")
+PUSH_KEY = cfg.get("push_key", "")
+
+sent = set()
+if os.path.exists(STATE):
+    try:
+        sent = set(json.load(open(STATE, encoding="utf-8")))
+    except Exception:
+        sent = set()
+
+# 指纹按写入顺序存 list（用于裁剪），另建 set 用于快速查重
+hash_list = []
+if os.path.exists(HASH_STATE):
+    try:
+        hash_list = [int(x) for x in json.load(open(HASH_STATE, encoding="utf-8"))]
+    except Exception:
+        hash_list = []
+sent_hashes = set(hash_list)
+
+
+def _dhash(path):
+    """64 位 dHash（纯 PIL）。失败返回 None（此时不拦这张图，靠路径去重兜底）。"""
+    if Image is None:
+        return None
+    try:
+        im = Image.open(path).convert("L").resize((9, 8), Image.LANCZOS)
+        px = list(im.get_flattened_data())
+        bits = 0
+        for y in range(8):
+            for x in range(8):
+                bits = (bits << 1) | (1 if px[y * 9 + x] > px[y * 9 + x + 1] else 0)
+        return bits
+    except Exception:
+        return None
+
+
+def _ham(a, b):
+    return bin(a ^ b).count("1")
+
+
+def _is_dup_hash(h):
+    if h is None:
+        return False
+    return any(_ham(h, s) <= 5 for s in sent_hashes)
+
+
+def _save_state():
+    """原子写两个状态文件：先写临时文件再改名。"""
+    tmp = STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(sent), f)
+    os.replace(tmp, STATE)
+    tmp2 = HASH_STATE + ".tmp"
+    with open(tmp2, "w", encoding="utf-8") as f:
+        json.dump(hash_list[-HASH_MAX:], f)
+    os.replace(tmp2, HASH_STATE)
+
+
+def note_folders():
+    """找到所有含图片的最里层文件夹（一个文件夹=一个笔记）。"""
+    out = []
+    if not os.path.isdir(MEDIA):
+        return out
+    for root, _dirs, files in os.walk(MEDIA):
+        imgs = sorted(
+            os.path.join(root, n) for n in files
+            if n.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+        )
+        if not imgs:
+            continue
+        if root in sent:
+            continue
+        if all(p in sent for p in imgs):
+            continue
+        out.append((root, imgs))
+    return sorted(out)
+
+
+def send_album(folder, imgs):
+    """一个笔记发成一个相册；超过10张分多组。返回成功张数。"""
+    author = os.path.basename(os.path.dirname(folder)).split("_")[0]
+    if not author or author == os.path.basename(folder):
+        author = os.path.basename(folder).split("_")[0]
+    total_ok = 0
+    for start in range(0, len(imgs), 10):
+        chunk = imgs[start:start + 10]
+        files = {}
+        media = []
+        fps = []
+        for i, path in enumerate(chunk):
+            key = f"p{i}"
+            fp = open(path, "rb")
+            fps.append(fp)
+            files[key] = (os.path.basename(path), fp)
+            item = {"type": "photo", "media": f"attach://{key}"}
+            if start == 0 and i == 0:
+                item["caption"] = author
+            media.append(item)
+        try:
+            url = RELAY_URL if RELAY_URL else f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup"
+            headers = {"X-Push-Key": PUSH_KEY} if PUSH_KEY else {}
+            r = requests.post(
+                url,
+                data={"chat_id": CHAT_ID, "media": json.dumps(media)},
+                files=files,
+                headers=headers,
+                timeout=60,
+            )
+            j = r.json()
+            if j.get("ok"):
+                total_ok += len(chunk)
+            else:
+                print(f"  FAIL {folder}: {j}", flush=True)
+                if j.get("error_code") == 429:
+                    wait = j.get("parameters", {}).get("retry_after", 30)
+                    print(f"  限流，等 {wait}s", flush=True)
+                    time.sleep(wait + 1)
+        except Exception as e:
+            print(f"  ERR {folder}: {e}", flush=True)
+        finally:
+            for fp in fps:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+        time.sleep(1)
+    return total_ok
+
+
+def _cleanup_folder(folder):
+    try:
+        if not os.listdir(folder):
+            os.rmdir(folder)
+    except Exception:
+        pass
+
+
+def main():
+    limit = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    gap = float(sys.argv[2]) if len(sys.argv) > 2 else 3
+    notes = note_folders()
+    if limit:
+        notes = notes[:limit]
+    print(f"待推 {len(notes)} 个笔记", flush=True)
+    done_notes = 0
+    done_imgs = 0
+    skipped_dup = 0
+    for idx, (folder, imgs) in enumerate(notes, 1):
+        # 内容去重：先算每张图的指纹，跳过已推过的
+        fresh = []
+        for p in imgs:
+            h = _dhash(p)
+            if _is_dup_hash(h):
+                skipped_dup += 1
+                continue
+            fresh.append((p, h))
+        if not fresh:
+            # 整条笔记的图都推过：记下路径防下次再扫，删掉本地文件
+            sent.add(folder)
+            for p in imgs:
+                sent.add(p)
+            _save_state()
+            for p in imgs:
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+            _cleanup_folder(folder)
+            print(f"[{idx}/{len(notes)}] {os.path.basename(folder)} 全是已推过的图，跳过", flush=True)
+            continue
+        send_paths = [p for p, h in fresh]
+        print(f"[{idx}/{len(notes)}] {os.path.basename(folder)} ({len(send_paths)}张" +
+              (f"，跳过 {len(imgs) - len(send_paths)} 张重复" if len(send_paths) < len(imgs) else "") + ")", flush=True)
+        ok = send_album(folder, send_paths)
+        if ok == len(send_paths):
+            # 先记下来再删文件：即使删文件时被杀，下次也不会重推
+            sent.add(folder)
+            for p in imgs:
+                sent.add(p)
+            for p, h in fresh:
+                if h is not None and h not in sent_hashes:
+                    sent_hashes.add(h)
+                    hash_list.append(h)
+            _save_state()
+            for p in send_paths:
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+            # 被跳过的重复图也删掉（它们已经在群里了，不用留）
+            for p in imgs:
+                if p not in send_paths:
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+            _cleanup_folder(folder)
+            done_notes += 1
+            done_imgs += ok
+            print(f"  已推并清理 {ok} 张", flush=True)
+        else:
+            print(f"  只成功 {ok}/{len(send_paths)}，本地文件保留", flush=True)
+            _save_state()
+        if idx < len(notes):
+            time.sleep(gap)
+    print(f"完成：{done_notes} 个笔记，{done_imgs} 张，跳过重复图 {skipped_dup} 张", flush=True)
+
+
+if __name__ == "__main__":
+    main()

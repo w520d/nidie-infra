@@ -1,0 +1,396 @@
+# -*- coding: utf-8 -*-
+"""微博关键词搜索 + 下载图片（试水版）。
+逻辑与小红书 run_search.py 一致：关键词轮换、每天只搜两轮、绝不触发风控。
+风控要点（按开源项目 MediaCrawler / weiboSpider 与社区反馈）：
+- 必须用登录态：m.weibo.cn 的 SUB Cookie（电脑版 weibo.com 的 SUB 不认，会 302 到登录页）。
+- 单账号单 IP：只用这一个微博账号，只跑上海服务器这一个 IP。
+- 并发 = 1，请求间隔随机 3-6 秒（固定间隔本身就是机器人特征；社区共识 1 分钟超 10 次会临时封 IP）。
+- 一天只搜两轮（09:00 / 15:00），一次 10-20 条；错开晚 8-10 点高峰。
+- 遇到 432 / 302 登录页 / 非 JSON，立即停并报“失效”，绝不重试登录。
+- 只拉公开搜索结果，不碰私信、不评论、不点赞。
+图片过滤：
+- 最小边 >= 500px；Laplacian 清晰度 >= 250（与 Nodaroo 机器人同阈值）。
+- CLIP 过滤（与 Nodaroo 机器人同一套标签；需服务器装好 torch+transformers，
+  未装好时自动跳过、只用上面两项）：美女标签须胜出且 >=0.35；
+  硬拒：动漫/插画 >=0.20，AI 图 >=0.20，faceless >=0.6，creepy/低质 >=0.5。
+  水印不拒（用户 2026-12-04：部分有水印也可以，只要图像质量高就行）。
+  这一步解决“AI 图”问题；微博图的水印是原图自带的（如 520yuewei.com 站点水印），
+  换 large/mw2000 尺寸去不掉；小红书 API 返回的是无水印原图，所以干净。
+- URL 去重（seen_urls.json）+ 推送时 dHash 内容去重（push_to_tg.py 已有）。
+用法: python run_search.py [条数，默认 21] [关键词，可选；不给则按轮换表取]
+      python run_search.py accounts [条数，默认 10]  # 跟账号模式：轮流抓 accounts.json 里博主的主页
+"""
+import json
+import os
+import random
+import sys
+import time
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+# 国内镜像下模型（服务器在大陆，huggingface.co 直连慢）
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+
+import requests
+from dotenv import load_dotenv
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+MEDIA = os.path.join(BASE, "datas", "media_datas")
+STATE = os.path.join(BASE, "keyword_state.json")
+COUNT_CONF = os.path.join(BASE, "search_count.conf")
+SEEN_URLS = os.path.join(BASE, "seen_urls.json")
+ACCOUNTS_FILE = os.path.join(BASE, "accounts.json")
+ACCOUNT_STATE = os.path.join(BASE, "account_state.json")
+
+load_dotenv(os.path.join(BASE, ".env"))
+SUB = os.getenv("WEIBO_SUB", "")
+SUBP = os.getenv("WEIBO_SUBP", "")
+
+UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 14_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0.3 Mobile/15E148 Safari/604.1"
+API = "https://m.weibo.cn/api/container/getIndex"
+
+# 与小红书同一套 14 词轮换
+ROTATION = ["瑜伽裤穿搭", "健身穿搭", "美女", "黑色穿搭", "韩系穿搭", "旗袍",
+            "连衣裙穿搭", "街拍", "瑜伽穿搭", "白色穿搭", "日系穿搭", "吊带裙穿搭",
+            "性感辣妹", "跑步穿搭"]
+
+MIN_DIM = 500
+MIN_SHARPNESS = 250.0
+
+
+def _sharpness(path):
+    """Laplacian 清晰度（纯 PIL + numpy）。失败返回 -1（不过滤，交给推送时判断）。"""
+    try:
+        import numpy as np
+        from PIL import Image
+        im = Image.open(path).convert("L")
+        a = np.asarray(im, dtype=np.float64)
+        lap = (-4 * a[1:-1, 1:-1] + a[:-2, 1:-1] + a[2:, 1:-1] + a[1:-1, :-2] + a[1:-1, 2:])
+        return float(lap.var())
+    except Exception:
+        return -1.0
+
+
+# ---- CLIP 过滤（与 Nodaroo 机器人同一套标签/阈值）----
+_CLIP_LABELS = [
+    "a photograph of a beautiful woman",       # 0 须胜出且 >= 0.35
+    "a photograph of a man",                    # 1
+    "an anime style image",                     # 2 硬拒 >= 0.20
+    "a digital illustration or artwork",        # 3 硬拒 >= 0.20
+    "a movie poster with text",                 # 4
+    "a landscape or object photo",              # 5
+    "a faceless person",                        # 6 硬拒 >= 0.6
+    "an image with a watermark",                # 7 仅参考，不拒（用户：有水印也可以）
+    "a creepy or disturbing image",             # 8 硬拒 >= 0.5
+    "a low-quality blurry image",               # 9 硬拒 >= 0.5
+    "an ordinary casual outfit snapshot",       # 10
+    "an AI-generated image of a woman",         # 11 硬拒 >= 0.20
+]
+_CLIP = {"model": None, "proc": None, "tried": False}
+
+
+def _clip_filter(paths):
+    """返回通过 CLIP 的图片路径子集。torch 未装好时返回原样（不过滤），并打印提示。"""
+    if not _CLIP["tried"]:
+        _CLIP["tried"] = True
+        try:
+            import torch
+            from transformers import CLIPModel, CLIPProcessor
+            _CLIP["model"] = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
+            _CLIP["proc"] = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
+            _CLIP["model"].eval()
+            print("  CLIP 已加载", flush=True)
+        except Exception as e:
+            print(f"  CLIP 未装好，跳过 AI/水印过滤（{type(e).__name__}）", flush=True)
+            _CLIP["model"] = None
+    if _CLIP["model"] is None:
+        return list(paths)
+    try:
+        import torch
+        from PIL import Image
+        model, proc = _CLIP["model"], _CLIP["proc"]
+        texts = proc(text=_CLIP_LABELS, return_tensors="pt", padding=True)
+        with torch.no_grad():
+            tf = model.get_text_features(**texts)
+            tf = tf / tf.norm(dim=-1, keepdim=True)
+        kept = []
+        for p in paths:
+            try:
+                im = Image.open(p).convert("RGB")
+                inp = proc(images=im, return_tensors="pt")
+                with torch.no_grad():
+                    vf = model.get_image_features(**inp)
+                    vf = vf / vf.norm(dim=-1, keepdim=True)
+                    logits = (vf @ tf.T) * model.logit_scale.exp()
+                    probs = torch.softmax(logits, dim=-1)[0].tolist()
+                best = max(range(len(probs)), key=lambda i: probs[i])
+                # 硬拒
+                if probs[2] >= 0.20 or probs[3] >= 0.20:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：动漫/插画 {max(probs[2], probs[3]):.2f}", flush=True)
+                    continue
+                # 水印不拒（用户：部分有水印也可以，质量高就行）
+                if probs[11] >= 0.20:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：AI {probs[11]:.2f}", flush=True)
+                    continue
+                if probs[6] >= 0.6 or probs[8] >= 0.5 or probs[9] >= 0.5:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：faceless/creepy/低质", flush=True)
+                    continue
+                if best != 0 or probs[0] < 0.35:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：美女标签 {probs[0]:.2f}（最高是 {best}）", flush=True)
+                    continue
+                kept.append(p)
+            except Exception:
+                kept.append(p)
+        return kept
+    except Exception as e:
+        print(f"  CLIP 出错，跳过本批过滤（{type(e).__name__}）", flush=True)
+        return list(paths)
+
+
+def _load_seen_urls():
+    if os.path.exists(SEEN_URLS):
+        try:
+            return set(json.load(open(SEEN_URLS, encoding="utf-8")))
+        except Exception:
+            return set()
+    return set()
+
+
+def _save_seen_urls(s):
+    tmp = SEEN_URLS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(s)[-20000:], f)
+    os.replace(tmp, SEEN_URLS)
+
+
+def _next_keyword():
+    st = {"index": 0}
+    if os.path.exists(STATE):
+        try:
+            st = json.load(open(STATE, encoding="utf-8"))
+        except Exception:
+            pass
+    idx = int(st.get("index", 0)) % len(ROTATION)
+    kw = ROTATION[idx]
+    st["index"] = (idx + 1) % len(ROTATION)
+    st["last"] = kw
+    with open(STATE, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
+    return kw
+
+
+def _default_count():
+    if os.path.exists(COUNT_CONF):
+        try:
+            return int(open(COUNT_CONF, encoding="utf-8").read().strip())
+        except Exception:
+            pass
+    return 21
+
+
+def _search(keyword, page):
+    params = {"containerid": "100103type=1&q=" + keyword,
+              "page_type": "searchall", "page": page}
+    headers = {"User-Agent": UA, "Referer": "https://m.weibo.cn/",
+               "Cookie": "SUB=" + SUB + "; SUBP=" + SUBP}
+    r = requests.get(API, params=params, headers=headers, timeout=15, allow_redirects=False)
+    if r.status_code in (302, 432):
+        return None, "LOGIN_EXPIRED"
+    if r.status_code != 200:
+        return None, "HTTP_" + str(r.status_code)
+    try:
+        j = r.json()
+    except Exception:
+        return None, "NOT_JSON"
+    if not j.get("ok"):
+        return None, "API_NOT_OK"
+    posts = []
+    for c in j.get("data", {}).get("cards", []):
+        mb = c.get("mblog")
+        if mb:
+            posts.append(mb)
+    return posts, "OK"
+
+
+def _user_timeline(uid, page=1):
+    """抓某博主的主页时间线（containerid=107603<uid>）。返回 (posts, status)。"""
+    params = {"containerid": "107603" + str(uid), "page": page}
+    headers = {"User-Agent": UA, "Referer": "https://m.weibo.cn/",
+               "Cookie": "SUB=" + SUB + "; SUBP=" + SUBP}
+    r = requests.get(API, params=params, headers=headers, timeout=15, allow_redirects=False)
+    if r.status_code in (302, 432):
+        return None, "LOGIN_EXPIRED"
+    if r.status_code != 200:
+        return None, "HTTP_" + str(r.status_code)
+    try:
+        j = r.json()
+    except Exception:
+        return None, "NOT_JSON"
+    if not j.get("ok"):
+        return None, "API_NOT_OK"
+    posts = []
+    for c in j.get("data", {}).get("cards", []):
+        mb = c.get("mblog")
+        if mb:
+            posts.append(mb)
+    return posts, "OK"
+
+
+def _load_accounts():
+    if os.path.exists(ACCOUNTS_FILE):
+        try:
+            return json.load(open(ACCOUNTS_FILE, encoding="utf-8"))
+        except Exception:
+            return []
+    return []
+
+
+def _next_account():
+    """轮换取下一个要抓的账号，返回 (account_dict, index)。"""
+    accs = _load_accounts()
+    if not accs:
+        return None, 0
+    st = {"index": 0}
+    if os.path.exists(ACCOUNT_STATE):
+        try:
+            st = json.load(open(ACCOUNT_STATE, encoding="utf-8"))
+        except Exception:
+            pass
+    idx = int(st.get("index", 0)) % len(accs)
+    acc = accs[idx]
+    st["index"] = (idx + 1) % len(accs)
+    st["last"] = acc.get("name", "")
+    with open(ACCOUNT_STATE, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
+    return acc, idx
+
+
+def main():
+    if not SUB:
+        print("SEARCH_FAIL: no WEIBO_SUB in .env", flush=True)
+        return
+    # 跟账号模式：python run_search.py accounts [条数]
+    if len(sys.argv) > 1 and sys.argv[1] == "accounts":
+        count = int(sys.argv[2]) if len(sys.argv) > 2 else 10
+        acc, _ = _next_account()
+        if not acc:
+            print("SEARCH_FAIL: no accounts in accounts.json", flush=True)
+            return
+        uid = str(acc["uid"])
+        print(f"ACCOUNT: {acc.get('name', '')} ({uid}) COUNT: {count}", flush=True)
+        posts, status = _user_timeline(uid, page=1)
+        if posts is None:
+            print(f"SEARCH_FAIL: {status}", flush=True)
+            print("失效" if status == "LOGIN_EXPIRED" else "SEARCH_FAIL", flush=True)
+            return
+        print(f"  主页第 1 页：{len(posts)} 条", flush=True)
+        with_pics = [p for p in posts if p.get("pics")]
+        _download_posts(with_pics[:count], count)
+        return
+    count = int(sys.argv[1]) if len(sys.argv) > 1 else _default_count()
+    keyword = sys.argv[2] if len(sys.argv) > 2 else _next_keyword()
+    print(f"KEYWORD: {keyword} COUNT: {count}", flush=True)
+
+    seen_urls = _load_seen_urls()
+    got_posts = []
+    page = 1
+    # 一页 10 条；多翻几页直到凑够 count（每页之间随机 3-6 秒）
+    while len(got_posts) < count and page <= 10:
+        posts, status = _search(keyword, page)
+        if posts is None:
+            print(f"SEARCH_FAIL: {status} (page {page})", flush=True)
+            print("失效" if status == "LOGIN_EXPIRED" else "SEARCH_FAIL", flush=True)
+            return
+        got_posts.extend(posts)
+        print(f"  page {page}: {len(posts)} 条", flush=True)
+        if len(got_posts) >= count:
+            break
+        page += 1
+        time.sleep(random.uniform(3, 6))
+
+    # 只要带图的帖子，按顺序取 count 条
+    with_pics = [p for p in got_posts if p.get("pics")]
+    chosen = with_pics[:count]
+    print(f"带图帖子 {len(with_pics)} 条，取 {len(chosen)} 条", flush=True)
+    _download_posts(chosen, count)
+
+
+def _download_posts(chosen, count):
+    """下载一批帖子的图片：尺寸 + 清晰度 + CLIP 过滤，保存到 media_datas。"""
+    seen_urls = _load_seen_urls()
+    dl_headers = {"User-Agent": UA, "Referer": "https://m.weibo.cn/"}
+    saved_notes = 0
+    saved_imgs = 0
+    for p in chosen:
+        author = (p.get("user") or {}).get("screen_name", "weibo").strip() or "weibo"
+        mid = str(p.get("mid") or p.get("id") or "")
+        # 文件夹名只留安全字符
+        safe_author = "".join(ch for ch in author if ch.isalnum() or ch in ("_", "-", " "))
+        folder = os.path.join(MEDIA, f"{safe_author}_{mid}")
+        os.makedirs(folder, exist_ok=True)
+        kept_paths = []
+        for i, pic in enumerate(p.get("pics") or []):
+            url = ((pic.get("large") or {}).get("url")) or pic.get("url") or ""
+            if not url or url in seen_urls:
+                continue
+            try:
+                rr = requests.get(url, headers=dl_headers, timeout=15)
+                if rr.status_code != 200 or len(rr.content) < 20000:
+                    continue
+                ext = ".jpg"
+                if ".png" in url:
+                    ext = ".png"
+                elif ".webp" in url:
+                    ext = ".webp"
+                fp = os.path.join(folder, f"image_{i + 1}{ext}")
+                with open(fp, "wb") as f:
+                    f.write(rr.content)
+                # 过滤：尺寸 + 清晰度
+                try:
+                    from PIL import Image
+                    im = Image.open(fp)
+                    if min(im.size) < MIN_DIM:
+                        os.remove(fp)
+                        continue
+                except Exception:
+                    pass
+                sh = _sharpness(fp)
+                if 0 <= sh < MIN_SHARPNESS:
+                    os.remove(fp)
+                    continue
+                seen_urls.add(url)
+                kept_paths.append(fp)
+            except Exception:
+                continue
+        # CLIP 过滤（水印不拒，AI/动漫拒）：有模型时生效，未装好时原样通过
+        n = 0
+        if kept_paths:
+            ok_paths = _clip_filter(kept_paths)
+            for fp in kept_paths:
+                if fp not in ok_paths:
+                    try:
+                        os.remove(fp)
+                    except Exception:
+                        pass
+            n = len(ok_paths)
+        if n > 0:
+            saved_notes += 1
+            saved_imgs += n
+            print(f"  {safe_author} ({mid}): {n} 张", flush=True)
+        else:
+            try:
+                os.rmdir(folder)
+            except Exception:
+                pass
+        time.sleep(random.uniform(2, 4))
+
+    _save_seen_urls(seen_urls)
+    print(f"SEARCH_OK: {saved_notes} 条笔记，{saved_imgs} 张图", flush=True)
+
+
+if __name__ == "__main__":
+    main()

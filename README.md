@@ -27,7 +27,13 @@
 | `xhs-server/push_to_tg.py` | 小红书推图脚本（经 Cloudflare 中转发到 Telegram 超级群） | 腾讯云服务器 |
 | `xhs-server/test_server.py` | 5 条笔记的连通性测试（Cookie 是否有效） | 腾讯云服务器 |
 | `xhs-server/xhs-keywords.json` | 115 个搜索关键词库（7 类，仅作参考，不照抄） | 同上 |
-| `xhs-server/spider-sleep-patch.diff` | Spider_XHS 的补丁说明：每次取笔记后停 2 秒 | 同上 |
+| `xhs-server/spider-sleep-patch.diff` | Spider_XHS 的补丁说明：每次取笔记后随机停 3–6 秒（2026-12-04 由固定 2 秒改为随机 3–6 秒，防风控） | 同上 |
+| `weibo/run_search.py` | 微博搜索脚本（关键词轮换 + 跟账号，CLIP 过滤，见 weibo/README.md） | 腾讯云服务器 |
+| `weibo/push_to_tg.py` | 微博推图脚本（加固版，复用小红书那份的逻辑） | 腾讯云服务器 |
+| `weibo/README.md` | 微博图源说明：移动端 API、Cookie 要求、风控、CLIP、水印结论 | 同上 |
+| `xiuren/run_fetch.py` | 秀人套图整套抓取脚本（翻页取全套，CLIP 过滤，按 10 张切 part，见 xiuren/README.md） | 腾讯云服务器 |
+| `xiuren/push_to_tg.py` | 秀人推图脚本（加固版，1 个 part = 1 条相册消息） | 腾讯云服务器 |
+| `xiuren/README.md` | 秀人套图项目说明：来源、分页、品牌轮换、定时、风控 | 同上 |
 | `eooce-worker/eooce-worker.js` | jiedian 节点 Worker 源码（eooce 分支） | jiedian25-11-25 |
 | `eooce-worker/deploy.py` | 上面 Worker 的部署脚本 | 同上 |
 | `makefun/SKILL.md` | make.fun 赏金任务的操作手册（平台规则、投稿流程） | make.fun |
@@ -47,8 +53,10 @@ Spider_XHS 本体是公开项目 `cv-cat/Spider_XHS`（本仓库只有定制脚�
 
 | 服务 | 跑在哪里 | 归属 | 作用 | 健康标志 |
 |---|---|---|---|---|
-| 小红书爬虫 + 推图 | 腾讯云 CVM 上海 4 区 `nidie的云`（见 5.4） | 用户 | 每天 09:00、15:00 各搜 21 条笔记，每 20 分钟向 Telegram 超级群推 1 条（每天 42 条） | 搜索返回 SEARCH_OK 且无验证；群里持续有新图 |
-| Telegram 图片机器人 | Nodaroo 免费容器（迈阿密 US5，见 5.1） | 用户 | 精品中国源，每 5 分钟推 1 张真人美女照片到同一超级群 | 群里持续有新图；容器面板显示 Online |
+| 小红书爬虫 + 推图 | 腾讯云 CVM 上海 4 区 `nidie的云`（见 4.4） | 用户 | 每天 09:00、15:00 各搜 21 条笔记，每 20 分钟向 Telegram 超级群推 1 条（每天 42 条） | 搜索返回 SEARCH_OK 且无验证；群里持续有新图 |
+| 微博搜索 + 推图 | 腾讯云 CVM 上海 4 区（见 4.7） | 用户 | 每天 09:00、15:00 各搜 20 条（关键词 10 条 + 跟账号 10 条），每 20 分钟推 1 条（每天最多 42 条），CLIP 过滤 AI 图 | 搜索返回 SEARCH_OK 且无 432/302；群里持续有新图 |
+| 秀人网套图 + 推图 | 腾讯云 CVM 上海 4 区（见 4.8） | 用户 | 每天 08:00、20:00 各整套抓 1 套写真（约 100–130 张），按 10 张切 part，每 20 分钟推 1 个 part | 抓取返回 FETCH_OK；群里持续有新图 |
+| Telegram 图片机器人 | Nodaroo 免费容器（迈阿密 US5，见 4.1） | 用户 | 精品中国源，每 5 分钟推 1 张真人美女照片到同一超级群 | 群里持续有新图；容器面板显示 Online |
 | 迈阿密 VLESS 节点 | 同上（sing-box，端口 25908） | 用户 | 备用美国节点，经 Cloudflare 中转 | 订阅里的 Miami 节点延迟正常 |
 | Vercel VLESS 节点 ×4 | Vercel 免费层（东京/新加坡/美国/德国） | 用户 | 主力免费节点，经 Cloudflare 中转 | 订阅里的 4 个 Vercel 节点延迟正常 |
 | jiedian 节点 | Cloudflare Worker（jiedian25-11-25） | 用户 | 无固定地区的中转节点，20 条线路 | 同上 |
@@ -60,7 +68,7 @@ Spider_XHS 本体是公开项目 `cv-cat/Spider_XHS`（本仓库只有定制脚�
 **关键域名**：`nodes.allone.qzz.io`（统一入口 + 订阅）、`vercel-tokyo.allone.qzz.io`（旧入口）、
 `jiedian.allone.de5.net`（jiedian 专用）。其余 4 个空域名（allonei.de5.net、allonei.qzz.io、nide.kdns.fr、nidie.ggff.net）无任何记录，可自由使用。
 
-**Telegram 超级群**：`-1005765629012`，两个推送（小红书、机器人）都推到这里。
+**Telegram 超级群**：`-1005765629012`，四条推图线（小红书、微博、秀人套图、机器人）都推到这里。
 
 ---
 
@@ -78,7 +86,8 @@ Spider_XHS 本体是公开项目 `cv-cat/Spider_XHS`（本仓库只有定制脚�
 | Nodaroo 面板 API Key | 通过 API 管理容器（读写文件、重启、看日志），不用进面板过验证 | 用户在 Nodaroo 面板里重新创建一个（面板 → 头像 → API Keys，权限给读写）。旧 Key 只在原智能体的保险库里，拿不到就新建一个，不影响容器本身 |
 | make.fun Keypair 文件 | make.fun 账号的身份（Solana 钱包）。**丢了这个文件，账号 plucky-lark-48-1652 就永远登不上，里面的投稿记录也拿不回来。没有重建办法。** | 用户电脑上的备份（必须有一份）。原智能体 VM 里有一份，但那台 VM 随时可能被回收，不能只靠它 |
 | make.fun API Key | 调用 make.fun API（有效期到 2026-12-24，到期后在平台重新生成） | make.fun 平台 → 设置 → API Keys |
-| 小红书 Cookie | 小红书登录态，存在服务器 `~/spider_xhs/.env`（COOKIES=...）。会过期 | ① 笔记本 `D:\xhs\Spider_XHS\.env` 里同步的那份（如果服务器那份丢了）；② 过期后必须用户本人在笔记本上扫码重新登录（见 5.4），**没有任何办法可以绕过扫码** |
+| 小红书 Cookie | 小红书登录态，存在服务器 `~/spider_xhs/.env`（COOKIES=...）。会过期 | ① 笔记本 `D:\xhs\Spider_XHS\.env` 里同步的那份（如果服务器那份丢了）；② 过期后必须用户本人在笔记本上扫码重新登录（见 4.4），**没有任何办法可以绕过扫码** |
+| 微博 Cookie（手机版） | 微博登录态，存在服务器 `~/weibo/.env`（WEIBO_SUB / WEIBO_SUBP）。**必须是 m.weibo.cn 域的 Cookie**，电脑版 weibo.com 的 SUB 不认，会 302 到登录页。会过期 | ① 用户本人在浏览器里从 m.weibo.cn 开发者工具复制（SUB 是 HttpOnly，页面 JS 读不到，只能用户手动拷）；② 过期后用户重新登录再拷一份。**没有任何办法可以绕过用户手动复制** |
 | Falitata 订阅 Token | Falitata 的 Clash 订阅链接 | 登录 skeet.cc.cd → Nodes 页面复制 |
 | URnetwork 代理 Token | 备用住宅代理（ur-clash.yaml 里） | URnetwork 账号后台 |
 
@@ -168,7 +177,8 @@ Spider_XHS 本体是公开项目 `cv-cat/Spider_XHS`（本仓库只有定制脚�
    如果 GitHub 在新服务器上拉不下来，改用本仓库 `xhs-server/` 的脚本 + 从笔记本拷一份
    `D:\xhs\Spider_XHS` 的代码（笔记本那份是 2026-12-03 传过去的完整版）。
 2. **打补丁**：按 `xhs-server/spider-sleep-patch.diff` 给 `spider/spider.py`
-   加 `import time` 和 `time.sleep(2)`（每次取笔记后停 2 秒，防风控）。
+   加 `import random`、`import time`，每次取笔记后 `time.sleep(random.uniform(3, 6))`
+   （随机 3–6 秒，防风控；固定 2 秒太规律且接近 30 条/分钟上限）。
 3. **放定制脚本**：把本仓库 `xhs-server/run_search.py`、`push_to_tg.py`、`test_server.py`
    拷到 `~/spider_xhs/`。
 4. **恢复登录态（二选一）**：
@@ -226,12 +236,110 @@ Spider_XHS 本体是公开项目 `cv-cat/Spider_XHS`（本仓库只有定制脚�
 - 如果还是超时：判定 Falitata 对用户不可用，删掉配置，回 6 条节点的合并订阅，不要再折腾。
 - 地址证明那一步**必须用户自己传真实证明**，不要传假图、不要伪造。
 
+### 4.7 微博搜索 + 推图要重建（腾讯云到期 / 换新服务器）
+
+**前置**：一台新 Linux 服务器（Ubuntu 20.04+，2 核 4G 即可），能出网；
+用户本人（取 Cookie 必须他动手，见第 4 步）。
+
+1. **建目录并放脚本**：在新服务器上建 `~/weibo/`，把本仓库 `weibo/run_search.py`、
+   `weibo/push_to_tg.py` 拷进去，再建 `~/weibo/datas/media_datas/` 和 `~/weibo/logs/`。
+   依赖：`requests`、`python-dotenv`、`Pillow`、`numpy`（CLIP 另见第 5 步）。
+   最省事是复用小红书那台服务器的 venv：`~/spider_xhs/venv/bin/python`（里面全装好了），
+   新服务器则新建 venv 并装上面几个包。
+2. **写推图配置** `~/weibo/tg_config.json`（值从第 3 节获取）：
+   ```json
+   {
+     "chat_id": "-1005765629012",
+     "relay_url": "https://nodes.allone.qzz.io/tg-push",
+     "push_key": "<从第 3 节获取的 TG_PUSH_KEY>"
+   }
+   ```
+   同小红书：这里只有 chat_id + 中转地址 + 推送密钥，**不要把 Bot Token 写进来**。
+3. **放账号列表**：把 `accounts.json`（10 个跟账号，见 weibo/README.md）拷到 `~/weibo/`。
+   没有这个文件时，跟账号模式会跳过、只跑关键词搜索。
+4. **恢复登录态（必须用户本人做）**：
+   - 用户在浏览器打开 `https://m.weibo.cn/`，确认已登录（微博账号“用户7548478741”），
+     按 F12 → 应用/存储 → Cookie → `.weibo.cn` 域，复制 `SUB` 和 `SUBP` 的值。
+   - **必须是 `.weibo.cn` 域的 Cookie。** 电脑版 `weibo.com` 的 SUB 不认，
+     搜接口会 302 跳到登录页（MediaCrawler issue #771 同款问题）。
+   - 把值写进服务器 `~/weibo/.env`：
+     ```
+     WEIBO_SUB=<用户复制的 SUB>
+     WEIBO_SUBP=<用户复制的 SUBP>
+     ```
+     **这个文件绝不进仓库。** SUB 是 HttpOnly，页面 JS 和任何工具都读不到，
+     只能用户手动从开发者工具里复制，**没有任何办法可以绕过这一步**。
+5. **装 CLIP（过滤 AI 图用）**：服务器 venv 里装 CPU 版 torch + transformers 4.44.2，
+   模型走国内镜像拉。步骤（不要用默认 PyPI 拉 CUDA 版，也不要装 transformers 5.x）：
+   ```bash
+   # 注意：服务器 venv 的 Python 是 3.11.0rc1，缺 sys.get_int_max_str_digits，
+   # transformers 5.x 会报 AttributeError，必须钉在 4.44.2
+   ./venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+   ./venv/bin/pip install transformers==4.44.2 -i https://pypi.tuna.tsinghua.edu.cn/simple
+   HF_ENDPOINT=https://hf-mirror.com ./venv/bin/python -c \
+     "from transformers import CLIPModel, CLIPProcessor; \
+      CLIPModel.from_pretrained('openai/clip-vit-base-patch32'); \
+      CLIPProcessor.from_pretrained('openai/clip-vit-base-patch32')"
+   ```
+   最后一行跑通、出现 "CLIP MODEL OK" 即装好（模型缓存约 582MB）。
+   **不要在智能体自己的 VM 上跑这一步**（会访问 huggingface.co 触发分享页审批，用户已禁止），
+   只在服务器上用 hf-mirror 装。
+   如果 CLIP 没装好，`run_search.py` 会自动跳过 CLIP 只用尺寸/清晰度过滤（会放行 AI 图，
+   先不要开推送，等 CLIP 装好再开）。
+6. **测试**：
+   ```bash
+   cd ~/weibo && ./venv/bin/python run_search.py 5 "美女"
+   ```
+   输出 `SEARCH_OK` 且日志里出现 `CLIP 已加载` 即通过；出现 302/432/非 JSON 表示
+   Cookie 失效或触发风控，停下来，回第 4 步（Cookie 失效）或等用户决定（风控）。
+   再跑 `./venv/bin/python push_to_tg.py 1`，群里应收到 1 条微博的图。
+7. **恢复定时任务**：按第 5 节把 crontab 布好（搜索 09:00/15:00，每次关键词 10 条 +
+   跟账号 10 条；推图每 20 分钟 1 条）。关键词轮换与小红书同一套 14 词表，
+   状态文件 `keyword_state.json`、`account_state.json` 会自动生成，不用手动建。
+8. **水印说明**：微博图的水印是原图自带的（如 520yuewei.com 站点水印），换图片尺寸去不掉；
+   用户 2026-12-04 已放开：水印不拒，只看质量（CLIP 水印分仅参考）。
+   不要为了去水印去改图或换源。
+
+### 4.8 秀人网套图要重建（腾讯云到期 / 换新服务器）
+
+**前置**：一台新 Linux 服务器（Ubuntu 20.04+，2 核 4G 即可），能出网。
+**这个项目不需要任何登录、没有任何密钥**，是四条推图线里重建最简单的。
+
+1. **建目录并放脚本**：在新服务器上建 `~/xiuren/`，把本仓库 `xiuren/run_fetch.py`、
+   `xiuren/push_to_tg.py` 拷进去，再建 `~/xiuren/datas/media_datas/` 和 `~/xiuren/logs/`。
+   再拷一份 `~/weibo/tg_config.json` 到 `~/xiuren/tg_config.json`
+   （同一个中转配置：chat_id + relay_url + push_key，**不要把 Bot Token 写进来**）。
+   依赖与微博相同（requests、Pillow、numpy + CLIP），最省事是复用小红书那台服务器的
+   venv：`~/spider_xhs/venv/bin/python`。CLIP 安装步骤见 4.7 第 5 步（同一套命令）。
+2. **测试抓取**：
+   ```bash
+   cd ~/xiuren && ./venv/bin/python run_fetch.py 1
+   ```
+   应输出品牌、列表套数、抓取的套图名、各页新增张数，最后 `FETCH_OK：N 个 part，M 张图`
+   （一套 132P 约 13–14 个 part、约 100 张图过 CLIP 后剩下）。`datas/media_datas/` 里
+   应出现 `<套图名>_p1`、`_p2`……文件夹，每个 ≤ 10 张图。
+   如果输出 `列表 0 套` 或页页 0 张：可能是秀人屋换了结构或挂了，先看 `logs/fetch.log`，
+   不要反复重试，等用户决定。
+3. **测试推送**：
+   ```bash
+   ./venv/bin/python push_to_tg.py 1
+   ```
+   群里应收到 1 条相册消息（≤10 张图）。推送逻辑与小红书相同：
+   推成功后删本地图、记入 `.pushed.json`；dHash 内容去重防重复。
+4. **恢复定时任务**：按第 5 节把 crontab 布好（抓取 08:00/20:00 各 1 套；
+   推图每 20 分钟 1 个 part）。状态文件 `set_state.json`、`seen_urls.json`
+   会自动生成，不用手动建。
+5. **铁律**：**同一套图绝不抓第二遍、绝不推第二遍。**
+   套图去重靠 `set_state.json`（记已抓套图 id）+ 推送时 dHash（记已推图指纹），
+   两层都在才算数。不要手动删状态文件“清一下试试”，删了会重复抓、重复推。
+
 ---
 
-## 5. 服务器 crontab（小红书，不依赖任何智能体）
+## 5. 服务器 crontab（小红书 / 微博 / 秀人，不依赖任何智能体）
 
-从 2026-12-04 起，小红书的搜索和推图不再走智能体的定时系统，改由腾讯云服务器自己的 crontab 执行。
-这样即使智能体不在了，小红书每天 42 条照样跑。**这是本仓库第 4 层。**
+从 2026-12-04 起，小红书、微博、秀人套图的搜索/抓取和推图都不再走智能体的定时系统，
+改由腾讯云服务器自己的 crontab 执行。这样即使智能体不在了，三条线照样跑。
+**这是本仓库第 4 层。**
 
 在服务器上（用户 `ubuntu`）执行 `crontab -e`，写入：
 
@@ -243,14 +351,31 @@ Spider_XHS 本体是公开项目 `cv-cat/Spider_XHS`（本仓库只有定制脚�
 0,20,40 9-22 * * * cd /home/ubuntu/spider_xhs && ./venv/bin/python push_to_tg.py 1 >> /home/ubuntu/spider_xhs/logs/push.log 2>&1
 # 2026-12-06 08:50 把每轮条数恢复为 21（2026-12-05 为清库存临时改为 11，见 crons.md）
 50 8 6 12 * echo 21 > /home/ubuntu/spider_xhs/search_count.conf
+
+# 微博：搜索 + 推图（2026-12-04 晚由服务器 crontab 执行，不依赖智能体）
+# 搜索：每天 09:00、15:00 各一次，每次关键词 10 条 + 跟账号 10 条，共 20 条
+0 9,15 * * * cd /home/ubuntu/weibo && /home/ubuntu/spider_xhs/venv/bin/python run_search.py >> logs/search.log 2>&1 && /home/ubuntu/spider_xhs/venv/bin/python run_search.py accounts 10 >> logs/search.log 2>&1
+# 推图：每 20 分钟 1 条，09:00-22:40，每天最多 42 条
+0,20,40 9-22 * * * cd /home/ubuntu/weibo && /home/ubuntu/spider_xhs/venv/bin/python push_to_tg.py 1 >> logs/push.log 2>&1
+
+# 秀人套图：抓取 + 推图（2026-12-04 晚由服务器 crontab 执行，不依赖智能体）
+# 抓取：每天 08:00、20:00 各抓 1 套（品牌轮换，见 xiuren/README.md）
+0 8,20 * * * cd /home/ubuntu/xiuren && /home/ubuntu/spider_xhs/venv/bin/python run_fetch.py 1 >> logs/fetch.log 2>&1
+# 推图：每 20 分钟 1 个 part，09:00-22:40
+0,20,40 9-22 * * * cd /home/ubuntu/xiuren && /home/ubuntu/spider_xhs/venv/bin/python push_to_tg.py 1 >> logs/push.log 2>&1
 ```
 
 说明：
 - `run_search.py` 不带条数参数时，先读 `~/spider_xhs/search_count.conf`（文件里只有一个数字），
   没有这个文件则默认 21；带了参数则以参数为准。关键词轮换由 `keyword_state.json` 自动推进。
-- 日志在 `~/spider_xhs/logs/`（search.log、push.log），出问题先看日志，不要直接重跑。
-- 搜一次约 5–6 分钟（21 条 × 2 秒间隔 + 下载），不要把两个搜索任务排得太近。
+- 微博和秀人用的都是 `~/spider_xhs/venv/bin/python`（系统 python3 没有 requests/dotenv，
+  且只有这个 venv 装了 torch + transformers）。三个项目共用一个 venv，换服务器时一起装。
+- 日志在各项目的 `logs/` 里（search.log、push.log、fetch.log），出问题先看日志，不要直接重跑。
+- 搜一次约 5–6 分钟（21 条 × 随机 3–6 秒间隔 + 下载），抓一套约 5–8 分钟，
+  不要把两个搜索/抓取任务排得太近。
 - 如果某天队列里没图了，push_to_tg.py 会安静退出，不报错，这是正常的。
+- 三条线的推图 crontab 时间完全重合（都在 :00/:20/:40），但各推各的队列、互不干扰；
+  群里同一分钟最多同时收到 3 条消息（小红书 1 条 + 微博 1 条 + 秀人 1 个 part）。
 
 ---
 
@@ -260,6 +385,10 @@ Spider_XHS 本体是公开项目 `cv-cat/Spider_XHS`（本仓库只有定制脚�
 |---|---|---|---|---|
 | 小红书搜索 | 每天 09:00、15:00 | 服务器 crontab | 各搜 21 条（2026-12-05 临时 11 条） | 关键词轮换，见 xhs-keywords.json |
 | 小红书推图 | 每 20 分钟，09:00–22:40 | 服务器 crontab | 每次推 1 条笔记（≤10 张图），每天 42 条 | 队列空了就安静退出 |
+| 微博搜索 | 每天 09:00、15:00 | 服务器 crontab | 每次关键词 10 条 + 跟账号 10 条，共 20 条 | 关键词轮换（与小红书同一套 14 词）；跟账号轮换 10 个号 |
+| 微博推图 | 每 20 分钟，09:00–22:40 | 服务器 crontab | 每次推 1 条微博（≤10 张图），每天最多 42 条 | 队列空了就安静退出；CLIP 未装好时不要开推送 |
+| 秀人套图抓取 | 每天 08:00、20:00 | 服务器 crontab | 每次整套抓 1 套写真（约 100–130 张），按 10 张切 part | 品牌轮换 xiuren/feilin/huayang/imiss/mfstar |
+| 秀人推图 | 每 20 分钟，09:00–22:40 | 服务器 crontab | 每次推 1 个 part（≤10 张图），每天约 26–28 个 part | 队列空了就安静退出 |
 | 每轮条数恢复 | 2026-12-06 08:50（一次性） | 服务器 crontab | 把 search_count.conf 改回 21 | 之后每天恢复 21+21 |
 | 机器人推图 | 连续，每 5 分钟 1 张 | Nodaroo 容器内 bot.py | 精品中国源，CLIP 过滤 | 容器删了就按 4.1 重建 |
 | Cloudflare 保活 | 每 5 分钟 | Cloudflare Cron 触发器 | ping 4 个 Vercel 源站 + 迈阿密 | 在 Worker 设置里，不在 crontab |
@@ -286,6 +415,10 @@ Spider_XHS 本体是公开项目 `cv-cat/Spider_XHS`（本仓库只有定制脚�
 10. **手机号、Token、UUID、Keypair 不要写进本仓库、不要发群里、不要留在聊天记录里。**
 11. **“测通”的标准是用户那边的网络**，不是智能体自己 VM 的结果。只在自己这边通了不算数。
 12. **用户说停就立刻停**，报清做到哪一步，不要追问、不要再推同一件。
+13. **秀人套图整套抓、按 part 推，绝不重复。** 一套写真要翻完所有分页一次拿全，
+    按 10 张切 part、每 20 分钟推 1 个 part；同一套图绝不抓第二遍、绝不推第二遍，
+    去重靠 `set_state.json`（记已抓套图 id）+ 推送时 dHash（记已推图指纹）两层。
+    不要手动删状态文件“清一下试试”，删了会重复抓、重复推。
 
 ---
 
