@@ -1,21 +1,38 @@
 # Patch for Spider_XHS (cv-cat/Spider_XHS, commit 23dab80)
-# Purpose: add a 2-second pause after each note fetch in spider_some_note,
+# Purpose: add a random pause after each note fetch in spider_some_note,
 # to flatten burst requests and lower the chance of HTTP 461 risk control.
-# Applied 2026-12-04 on the server. Re-apply after any fresh clone/pull.
+# Applied 2026-12-04 on the server; updated the same evening (see below).
+# Re-apply after any fresh clone/pull.
+#
 # --- spider/spider.py (line 1) ---
-# Add:
+# Add (as the first imports, before the existing imports):
+#   import random
 #   import time
-# (as the first import, before the existing imports)
+#
 # --- spider/spider.py, inside spider_some_note(), after the note fetch loop body ---
 # Original:
 #         for note_url in notes:
 #             success, msg, note_info = self.spider_note(note_url, proxies)
 #             if note_info is not None and success:
 #                 note_list.append(note_info)
-# Patched (add the two lines after note_list.append):
+# Patched (add the lines after note_list.append):
 #         for note_url in notes:
 #             success, msg, note_info = self.spider_note(note_url, proxies)
 #             if note_info is not None and success:
 #                 note_list.append(note_info)
-#             # 2026-12-04: 每次取笔记后停 2 秒，拉平突发请求，降低 461 风控概率
-#             time.sleep(2)
+#             # 2026-12-04: 每次取笔记后随机停 3-6 秒，拉平突发请求，降低 461 风控概率
+#             # 2026-12-04 晚：固定 2 秒太规律、且接近 30 条/分钟上限，改随机 3-6 秒
+#             # （社区反馈：XHS-Downloader #288 建议 3-8 秒随机延迟；笔记详情上限约 30 条/分钟）
+#             time.sleep(random.uniform(3, 6))
+#
+# Why random 3-6s (not fixed 2s):
+# - XHS rate limits (community reports): note detail ~30/min, search ~20/min.
+#   Fixed 2s = ~30 notes/min during a burst, right at the limit.
+#   Random 3-6s = ~10-20 notes/min, comfortably below it.
+# - A fixed interval is itself a bot fingerprint; random jitter looks human.
+# - XHS-Downloader issue #288 (frequent scraping triggers risk control):
+#   recommends 3-8s random delay, mainland-China IP, complete login Cookie,
+#   no concurrent hammering; once triggered, the block lasts ~24h.
+# - Our other mitigations (already in place): only 2 searches/day, 21 notes/run,
+#   reuse the already-valid login Cookie (never fresh login), no separate
+#   health-check probes, mainland server IP (Tencent Shanghai), no proxy.
