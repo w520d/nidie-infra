@@ -7,9 +7,9 @@
 
 ```cron
 # 小红书搜索：每天 09:00、15:00，条数读 search_count.conf（默认 21）
-0 9,15 * * * cd /home/ubuntu/spider_xhs && python3 run_search.py >> /home/ubuntu/spider_xhs/logs/search.log 2>&1
+0 9,15 * * * cd /home/ubuntu/spider_xhs && ./venv/bin/python run_search.py >> /home/ubuntu/spider_xhs/logs/search.log 2>&1
 # 小红书推图：每 20 分钟 1 条，09:00-22:40，每天 42 条
-0,20,40 9-22 * * * cd /home/ubuntu/spider_xhs && python3 push_to_tg.py >> /home/ubuntu/spider_xhs/logs/push.log 2>&1
+0,20,40 9-22 * * * cd /home/ubuntu/spider_xhs && ./venv/bin/python push_to_tg.py 1 >> /home/ubuntu/spider_xhs/logs/push.log 2>&1
 # 一次性：2026-12-06 08:50 把每轮条数恢复为 21
 50 8 6 12 * echo 21 > /home/ubuntu/spider_xhs/search_count.conf
 ```

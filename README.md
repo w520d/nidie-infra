@@ -191,7 +191,7 @@ Spider_XHS 本体是公开项目 `cv-cat/Spider_XHS`（本仓库只有定制脚�
    ```
    输出 SERVER_OK（搜到 5 条、无验证）即通过；输出 EXPIRED 表示 Cookie 失效，回第 4 步；
    输出带验证/461 表示触发风控，停下来，等用户决定，不要反复试。
-   再跑 `python3 push_to_tg.py`，群里应收到 1 条笔记的图。
+   再跑 `./venv/bin/python push_to_tg.py 1`，群里应收到 1 条笔记的图。
 7. **恢复定时任务**：按第 6 节把 crontab 布好（搜索 09:00/15:00 各 21 条，推图每 20 分钟 1 条）。
    关键词轮换会自动从 `xhs-server/xhs-keywords.json` 的 14 词轮换表开始（第一次是瑜伽裤穿搭）。
    状态文件 `keyword_state.json` 会自动生成，不用手动建。
@@ -238,9 +238,9 @@ Spider_XHS 本体是公开项目 `cv-cat/Spider_XHS`（本仓库只有定制脚�
 ```cron
 # 小红书：搜索 + 推图（2026-12-04 起由服务器 crontab 执行，不依赖智能体）
 # 搜索：每天 09:00、15:00 各一次，条数读 search_count.conf（默认 21）
-0 9,15 * * * cd /home/ubuntu/spider_xhs && python3 run_search.py >> /home/ubuntu/spider_xhs/logs/search.log 2>&1
+0 9,15 * * * cd /home/ubuntu/spider_xhs && ./venv/bin/python run_search.py >> /home/ubuntu/spider_xhs/logs/search.log 2>&1
 # 推图：每 20 分钟 1 条，09:00-22:40，共 42 条/天
-0,20,40 9-22 * * * cd /home/ubuntu/spider_xhs && python3 push_to_tg.py >> /home/ubuntu/spider_xhs/logs/push.log 2>&1
+0,20,40 9-22 * * * cd /home/ubuntu/spider_xhs && ./venv/bin/python push_to_tg.py 1 >> /home/ubuntu/spider_xhs/logs/push.log 2>&1
 # 2026-12-06 08:50 把每轮条数恢复为 21（2026-12-05 为清库存临时改为 11，见 crons.md）
 50 8 6 12 * echo 21 > /home/ubuntu/spider_xhs/search_count.conf
 ```

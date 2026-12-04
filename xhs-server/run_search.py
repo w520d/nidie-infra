@@ -12,8 +12,16 @@ cookies = os.environ.get("COOKIES", "").strip()
 if not cookies:
     print("EXPIRED: .env 里没有 COOKIES")
     sys.exit(2)
-count = int(sys.argv[1]) if len(sys.argv) > 1 else 21
 BASE = os.path.dirname(os.path.abspath(__file__))
+def _default_count():
+    # 2026-12-04: 服务器 crontab 模式下，条数读 search_count.conf（文件里只有一个数字），
+    # 没有该文件则默认 21。带了命令行参数则以参数为准。
+    try:
+        with open(os.path.join(BASE, "search_count.conf"), encoding="utf-8") as f:
+            return int(f.read().strip())
+    except Exception:
+        return 21
+count = int(sys.argv[1]) if len(sys.argv) > 1 else _default_count()
 STATE_FILE = os.path.join(BASE, "keyword_state.json")
 DEFAULT_ROTATION = ["瑜伽裤穿搭", "健身穿搭", "美女", "黑色穿搭", "韩系穿搭", "旗袍", "连衣裙穿搭", "街拍", "瑜伽穿搭", "白色穿搭", "日系穿搭", "吊带裙穿搭", "性感辣妹", "跑步穿搭"]
 keyword = sys.argv[2] if len(sys.argv) > 2 else None
