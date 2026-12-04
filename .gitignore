@@ -1,0 +1,24 @@
+# === Secrets: never commit ===
+*.env
+.env
+bot_config.json
+tg_config.json
+*keypair*.json
+makefun-keypair.json
+.node-state.json
+.bot-state.json
+.pushed.json
+keyword_state.json
+search_count.conf
+*.pem
+*.key
+# === Runtime / state ===
+__pycache__/
+*.pyc
+logs/
+datas/
+node_modules/
+venv/
+*.log
+# === Local sync records ===
+*.muse-github-snapshot-sync.json*

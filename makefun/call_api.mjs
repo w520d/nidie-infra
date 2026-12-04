@@ -1,0 +1,10 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+const creds = JSON.parse(readFileSync(homedir()+'/.makefun/credentials','utf8'));
+const key = creds.keys['https://make.fun'].key;
+const path = process.argv[2]; const out = process.argv[3];
+const res = await fetch('https://make.fun'+path, {headers:{'x-api-key':key,'Accept':'application/json'}});
+const text = await res.text();
+console.log('HTTP', res.status);
+if (out) writeFileSync(out, text);
+console.log(text.slice(0,3000));

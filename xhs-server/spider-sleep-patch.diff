@@ -1,0 +1,21 @@
+# Patch for Spider_XHS (cv-cat/Spider_XHS, commit 23dab80)
+# Purpose: add a 2-second pause after each note fetch in spider_some_note,
+# to flatten burst requests and lower the chance of HTTP 461 risk control.
+# Applied 2026-12-04 on the server. Re-apply after any fresh clone/pull.
+# --- spider/spider.py (line 1) ---
+# Add:
+#   import time
+# (as the first import, before the existing imports)
+# --- spider/spider.py, inside spider_some_note(), after the note fetch loop body ---
+# Original:
+#         for note_url in notes:
+#             success, msg, note_info = self.spider_note(note_url, proxies)
+#             if note_info is not None and success:
+#                 note_list.append(note_info)
+# Patched (add the two lines after note_list.append):
+#         for note_url in notes:
+#             success, msg, note_info = self.spider_note(note_url, proxies)
+#             if note_info is not None and success:
+#                 note_list.append(note_info)
+#             # 2026-12-04: 每次取笔记后停 2 秒，拉平突发请求，降低 461 风控概率
+#             time.sleep(2)

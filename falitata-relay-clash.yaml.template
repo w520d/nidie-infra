@@ -1,0 +1,80 @@
+# Falitata 节点中转配置 v3（Clash）— 改走迈阿密中转
+# 原理：Falitata 的节点全指到同一台达拉斯服务器 23.238.37.178，从国内直连超时。
+# v2 走东京（Vercel/AWS）中转还是超时，可能是 Falitata 那边拦了 AWS 段，或者 Vercel serverless 转 TCP 不稳。
+# 这一版改走迈阿密（Nodaroo 容器，不是 AWS，sing-box 直接跑 TCP 转发）当中转：
+# 你的流量 → Nodaroo-Miami（经 Cloudflare 中转，能通） → Falitata 服务器 → 互联网
+# Hysteria2 是 UDP，走不了中转，这里只放 VLESS。
+# 用法：把这个链接作为订阅添加到 Clash，选 Falitata-London 或 NewYork。
+port: 7890
+socks-port: 7891
+allow-lan: false
+mode: rule
+log-level: info
+proxies:
+  - name: "Nodaroo-Miami"
+    type: vless
+    server: nodes.allone.qzz.io
+    port: 443
+    uuid: <UUID>
+    tls: true
+    servername: nodes.allone.qzz.io
+    network: ws
+    ws-opts:
+      path: /miami
+      headers:
+        Host: nodes.allone.qzz.io
+  - name: "Falitata-London"
+    type: vless
+    server: 23.238.37.178
+    port: 8453
+    uuid: <UUID>
+    network: tcp
+    tls: true
+    servername: skeet.cc.cd
+    skip-cert-verify: true
+    client-fingerprint: chrome
+    dialer-proxy: "Nodaroo-Miami"
+  - name: "Falitata-NewYork"
+    type: vless
+    server: 23.238.37.178
+    port: 8443
+    uuid: <UUID>
+    network: tcp
+    tls: true
+    servername: skeet.cc.cd
+    skip-cert-verify: true
+    client-fingerprint: chrome
+    dialer-proxy: "Nodaroo-Miami"
+  - name: "Falitata-Frankfurt"
+    type: vless
+    server: 23.238.37.178
+    port: 8463
+    uuid: <UUID>
+    network: tcp
+    tls: true
+    servername: skeet.cc.cd
+    skip-cert-verify: true
+    client-fingerprint: chrome
+    dialer-proxy: "Nodaroo-Miami"
+  - name: "Falitata-Toronto"
+    type: vless
+    server: 23.238.37.178
+    port: 8473
+    uuid: <UUID>
+    network: tcp
+    tls: true
+    servername: skeet.cc.cd
+    skip-cert-verify: true
+    client-fingerprint: chrome
+    dialer-proxy: "Nodaroo-Miami"
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "Nodaroo-Miami"
+      - "Falitata-London"
+      - "Falitata-NewYork"
+      - "Falitata-Frankfurt"
+      - "Falitata-Toronto"
+rules:
+  - MATCH,PROXY
