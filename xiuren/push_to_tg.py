@@ -108,6 +108,10 @@ def note_folders():
     if not os.path.isdir(MEDIA):
         return out
     for root, _dirs, files in os.walk(MEDIA):
+        # 跳过临时/隐藏文件夹：CLIP 拒掉的图暂存在 .tmp_* 里，绝不能推出去
+        _dirs[:] = [d for d in _dirs if not d.startswith(".")]
+        if os.path.basename(root).startswith("."):
+            continue
         imgs = sorted(
             os.path.join(root, n) for n in files
             if n.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))

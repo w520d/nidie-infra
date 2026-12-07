@@ -47,9 +47,16 @@ os.makedirs(LOGS, exist_ok=True)
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 SITE = "https://www.xiurenwu.com"
 
-BRANDS = ["xiuren", "feilin", "huayang", "imiss", "mfstar"]
+BRANDS = ["xiuren", "feilin", "huayang", "imiss", "mfstar",
+          "youmi", "xiaoyu", "xingyan", "youwu", "miitao"]
+# 美人湖（meirenhu.com）：静态站，品牌更多。绝不碰 bololi 分类。
+MRH_SITE = "https://www.meirenhu.com"
+MRH_BRANDS = ["candy", "dkgirl", "feilin", "huayang", "huayan", "imiss",
+              "leyuan", "mfstar", "micat", "miitao", "mintye", "mistar",
+              "mtmeng", "mygirl"]
 MIN_DIM = 500
-MIN_SHARPNESS = 250.0
+# 秀人系工作室图清晰度低（实测 10-72），250 是按机器人纹理图源定的，不适用
+MIN_SHARPNESS = 30.0
 CHUNK = 10          # 每 part 文件夹最多 10 张图（Telegram 单条相册上限）
 MAX_PAGES = 12      # 单套图最多翻 12 页（防死循环；132P 约 7 页）
 DEFAULT_SETS = 1
@@ -68,7 +75,10 @@ def _sharpness(path):
         return -1.0
 
 
-# ---- CLIP 过滤（与 Nodaroo 机器人 / 微博同一套标签/阈值）----
+# ---- CLIP 过滤（秀人系专用标签：去掉水印标签）----
+# 实测：水印标签会抢走美女标签的胜出位（美人湖 8 张实图：带水印标签时美女 0.05-0.42，
+# 去掉后全部 1.00，AI/动漫/插画全 0.00）。用户已放宽水印（有水印也可以），
+# 所以本频道不把水印当竞争标签；AI/动漫/插画/无脸/惊悚/低质硬拒不变。
 _CLIP_LABELS = [
     "a photograph of a beautiful woman",       # 0 须胜出且 >= 0.35
     "a photograph of a man",                    # 1
@@ -77,11 +87,10 @@ _CLIP_LABELS = [
     "a movie poster with text",                 # 4
     "a landscape or object photo",              # 5
     "a faceless person",                        # 6 硬拒 >= 0.6
-    "an image with a watermark",                # 7 仅参考，不拒（用户：有水印也可以）
-    "a creepy or disturbing image",             # 8 硬拒 >= 0.5
-    "a low-quality blurry image",               # 9 硬拒 >= 0.5
-    "an ordinary casual outfit snapshot",       # 10
-    "an AI-generated image of a woman",         # 11 硬拒 >= 0.20
+    "a creepy or disturbing image",             # 7 硬拒 >= 0.5
+    "a low-quality blurry image",               # 8 硬拒 >= 0.5
+    "an ordinary casual outfit snapshot",       # 9
+    "an AI-generated image of a woman",         # 10 硬拒 >= 0.20
 ]
 _CLIP = {"model": None, "proc": None, "tried": False}
 
@@ -124,10 +133,10 @@ def _clip_filter(paths):
                 if probs[2] >= 0.20 or probs[3] >= 0.20:
                     print(f"    CLIP 拒 {os.path.basename(p)}：动漫/插画 {max(probs[2], probs[3]):.2f}", flush=True)
                     continue
-                if probs[11] >= 0.20:
-                    print(f"    CLIP 拒 {os.path.basename(p)}：AI {probs[11]:.2f}", flush=True)
+                if probs[10] >= 0.20:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：AI {probs[10]:.2f}", flush=True)
                     continue
-                if probs[6] >= 0.6 or probs[8] >= 0.5 or probs[9] >= 0.5:
+                if probs[6] >= 0.6 or probs[7] >= 0.5 or probs[8] >= 0.5:
                     print(f"    CLIP 拒 {os.path.basename(p)}：faceless/creepy/低质", flush=True)
                     continue
                 if best != 0 or probs[0] < 0.35:
@@ -244,6 +253,77 @@ def _album_title(sid, brand):
     return f"{brand}_{sid}"
 
 
+def _mrh_list_set_ids(brand):
+    """美人湖品牌页 /group/<brand>.html 取专辑 id（按新旧排序）。"""
+    html = requests.get(f"{MRH_SITE}/group/{brand}.html",
+                        headers={"User-Agent": UA, "Referer": MRH_SITE + "/"},
+                        timeout=25).text
+    ids = []
+    seen = set()
+    for m in re.finditer(r'href="/pic/(\d+)\.html"', html):
+        sid = m.group(1)
+        if sid not in seen:
+            seen.add(sid)
+            ids.append(sid)
+    return ids
+
+
+def _mrh_album_pages(sid):
+    """美人湖专辑 /pic/<id>.html，分页 /pic/<id>-<n>.html（约 3 张/页）。
+    只取 cdn6.mmdb.cc 的原图（img.05mm3a.cc / p11.mmdb.cc 是相关推荐缩略图）。"""
+    urls = []
+    seen = set()
+    for page in range(1, 40 + 1):
+        url = f"{MRH_SITE}/pic/{sid}.html" if page == 1 else f"{MRH_SITE}/pic/{sid}-{page}.html"
+        try:
+            html = requests.get(url, headers={"User-Agent": UA, "Referer": MRH_SITE + "/"},
+                                timeout=25).text
+        except Exception as e:
+            print(f"    第 {page} 页拉取失败（{type(e).__name__}），停止翻页", flush=True)
+            break
+        found = re.findall(
+            r'((?:https?:)?//i5mt1\.jjiutu\.com/cdn\d+\.mmdb\.cc/[^"\'\s<>]+\.(?:jpg|jpeg|png|webp))',
+            html)
+        new = 0
+        for u in found:
+            u = u.replace("\\/", "/").strip()
+            if not u.startswith("http"):
+                u = "https:" + u if u.startswith("//") else u
+            if u and u not in seen:
+                seen.add(u)
+                urls.append(u)
+                new += 1
+        print(f"    第 {page} 页：{len(found)} 个链接，新增 {new} 张", flush=True)
+        if new == 0:
+            break
+        time.sleep(random.uniform(3, 6))
+    return urls
+
+
+def _mrh_album_title(sid):
+    try:
+        html = requests.get(f"{MRH_SITE}/pic/{sid}.html",
+                            headers={"User-Agent": UA, "Referer": MRH_SITE + "/"},
+                            timeout=25).text
+        m = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
+        if m:
+            t = re.sub(r"<[^>]+>", " ", m.group(1)).strip()
+            t = re.sub(r"[-_ ]*美人湖.*$", "", t).strip()
+            return t
+    except Exception:
+        pass
+    return f"meirenhu_{sid}"
+
+
+def _mrh_download(url, path):
+    r = requests.get(url, headers={"User-Agent": UA, "Referer": MRH_SITE + "/"},
+                     timeout=20)
+    r.raise_for_status()
+    with open(path, "wb") as f:
+        f.write(r.content)
+    return len(r.content)
+
+
 def _blocked_title(title):
     bad = ["动漫", "二次元", "插画", "cosplay", "漫展", "男", "男生", "男模", "男人",
            "情侣", "夫妻", "兄弟", "舞蹈", "校服", "JK", "学生", "少女", "萝莉", "幼",
@@ -264,52 +344,64 @@ def _download(url, path):
 def main():
     n_sets = int(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_SETS
     brand_arg = sys.argv[2] if len(sys.argv) > 2 else None
+    source = sys.argv[3] if len(sys.argv) > 3 else "xiurenwu"  # xiurenwu | meirenhu
     st = _load_state()
     seen_sets = set(st.get("seen_sets", []))
     seen_urls = _load_seen_urls()
     done = 0
     for _ in range(n_sets):
-        brand = brand_arg or BRANDS[int(st.get("brand_idx", 0)) % len(BRANDS)]
+        if source == "meirenhu":
+            brands = MRH_BRANDS
+            state_key = "mrh_brand_idx"
+        else:
+            brands = BRANDS
+            state_key = "brand_idx"
+        brand = brand_arg or brands[int(st.get(state_key, 0)) % len(brands)]
         if not brand_arg:
-            st["brand_idx"] = (int(st.get("brand_idx", 0)) + 1) % len(BRANDS)
-        print(f"品牌：{brand}", flush=True)
+            st[state_key] = (int(st.get(state_key, 0)) + 1) % len(brands)
+        print(f"来源：{source} 品牌：{brand}", flush=True)
         try:
-            ids = _list_set_ids(brand)
+            ids = _mrh_list_set_ids(brand) if source == "meirenhu" else _list_set_ids(brand)
         except Exception as e:
             print(f"  列表页失败：{e}", flush=True)
             continue
         print(f"  列表 {len(ids)} 套", flush=True)
         target = None
         for sid in ids:
-            if sid not in seen_sets:
+            key = f"mrh:{sid}" if source == "meirenhu" else sid
+            if key not in seen_sets:
                 target = sid
                 break
         if target is None:
             print("  该品牌列表里的套图都抓过了", flush=True)
             continue
-        title = _album_title(target, brand)
+        target_key = f"mrh:{target}" if source == "meirenhu" else target
+        title = _mrh_album_title(target) if source == "meirenhu" else _album_title(target, brand)
         print(f"  抓取：{title}（{brand}/{target}）", flush=True)
         if _blocked_title(title):
             print("  标题命中屏蔽词，跳过", flush=True)
-            seen_sets.add(target)
+            seen_sets.add(target_key)
             _save_state({**st, "seen_sets": sorted(seen_sets)[-5000:]})
             continue
-        urls = _album_pages(target, brand)
+        urls = _mrh_album_pages(target) if source == "meirenhu" else _album_pages(target, brand)
         print(f"  共 {len(urls)} 张原图", flush=True)
         fresh = [u for u in urls if u not in seen_urls]
         print(f"  去重后新增 {len(fresh)} 张", flush=True)
         if not fresh:
-            seen_sets.add(target)
+            seen_sets.add(target_key)
             _save_state({**st, "seen_sets": sorted(seen_sets)[-5000:]})
             continue
         # 下载 + 尺寸/清晰度过滤
-        tmpdir = os.path.join(MEDIA, f".tmp_{brand}_{target}")
+        tmpdir = os.path.join(MEDIA, f".tmp_{source}_{brand}_{target}")
         os.makedirs(tmpdir, exist_ok=True)
         kept_paths = []
         for i, u in enumerate(fresh):
             p = os.path.join(tmpdir, f"img_{i:03d}.jpg")
             try:
-                _download(u, p)
+                if source == "meirenhu":
+                    _mrh_download(u, p)
+                else:
+                    _download(u, p)
                 from PIL import Image
                 im = Image.open(p)
                 w, h = im.size
@@ -327,7 +419,15 @@ def main():
                     pass
             time.sleep(random.uniform(0.5, 1.5))
         print(f"  尺寸/清晰度后剩 {len(kept_paths)} 张", flush=True)
+        _before_clip = list(kept_paths)
         kept_paths = _clip_filter(kept_paths)
+        # 删掉 CLIP 拒掉的文件，不然 tmpdir 清不掉，下次推送会误推
+        for _p in _before_clip:
+            if _p not in kept_paths:
+                try:
+                    os.remove(_p)
+                except Exception:
+                    pass
         print(f"  CLIP 后剩 {len(kept_paths)} 张", flush=True)
         if not kept_paths:
             print("  全被滤掉，本套跳过", flush=True)
@@ -335,7 +435,7 @@ def main():
                 os.rmdir(tmpdir)
             except Exception:
                 pass
-            seen_sets.add(target)
+            seen_sets.add(target_key)
             _save_state({**st, "seen_sets": sorted(seen_sets)[-5000:]})
             continue
         # 按 10 张一切，分 part 文件夹
@@ -355,7 +455,7 @@ def main():
         for u in fresh:
             seen_urls.add(u)
         _save_seen_urls(seen_urls)
-        seen_sets.add(target)
+        seen_sets.add(target_key)
         _save_state({**st, "seen_sets": sorted(seen_sets)[-5000:]})
         print(f"  FETCH_OK：{n_parts} 个 part，{len(kept_paths)} 张图", flush=True)
         done += 1

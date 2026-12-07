@@ -73,6 +73,19 @@ BLOCK_TEXT = [
     "情侣", "夫妻", "兄弟", "舞蹈", "校服", "JK", "学生", "少女",
     "萝莉", "幼", "童", "未成年", "高中", "初中", "小学", "儿童", "男孩", "女孩",
     "上映", "电影", "海报", "预告", "领衔", "主演", "首映", "定档",
+    "欧美",
+    # 2026-12-06 用户：AI 图又漏推。今日头条/网易的“高颜值…写真组图推荐：Vol.23.0xx”
+    # 系列是 AI 生成图打包成的文章，CLIP 的 AI 标签对这种写实 AI 常常不触发，
+    # 直接按标题拦掉整个系列。真人写真帖不会用“组图推荐：Vol.”这种格式。
+    "组图推荐",
+    # 2026-12-06 18:36 用户：拉黑今日头条图源；素材天下那张低质量老图也不要。
+    # “组图推荐”已拦但 17:06/17:26 同系列仍被推，说明光拦系列名不够——
+    # 直接拉黑整个今日头条来源 + 素材站图库类标题。
+    "今日头条",
+    "素材天下", "素材编号", "写真素材", "图片下载", "图库",
+    # 2026-12-06 19:17 用户：海滩比基尼外国女人又推了，标题“穿着泳衣的漂亮年轻女人图片素材”。
+    # “图片素材”没拦到——补上图片素材和裸词“素材”（机器人标题里带“素材”几乎全是图库/素材站的老图）。
+    "图片素材", "素材",
 ]
 BLOCK_THREAD = [
     "teen", "young", "school", "loli", "shota", "trap", "femboy", "male",
@@ -101,6 +114,9 @@ CLIP_LABELS = [
     "a low-quality, blurry, or amateur photograph",
     "an ordinary casual outfit snapshot",
     "an AI-generated image of a woman",
+    # 2026-12-06 19:20 用户：丝绸洗护教程图又推了（“猫师傅 gz-778899000”）。
+    # 教程/科普图里有人，纯文字标签不触发；加一个教程标签做硬拒。
+    "a tutorial or how-to image with text instructions",
 ]
 CLIP_ACCEPT_PROB = 0.35  # raised 0.30 -> 0.35 on 2026-12-04 ~14:05 (user: bot is now the premium channel, only good-looking boutique images; XHS covers the broad stream)
 CLIP_MODEL = "openai/clip-vit-base-patch32"
@@ -242,7 +258,11 @@ def load_state():
         with open(STATE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         return {
-            "seen": set(data.get("seen") or []),
+            # 2026-12-06 用户：重复图还在推。seen 原先是 set，保存时用
+            # sorted(...)[-1000:] 截断——按字母顺序截，360: 开头的 URL
+            #（字母序靠前）最先被丢，等于 360 的去重记录最先失效。
+            # 改成按插入顺序保留最近 5000 条，sent_hashes 500 -> 2000。
+            "seen": dict.fromkeys(data.get("seen") or []),
             "sent_ids": list(data.get("sent_ids") or []),
             "dt_start": dict(data.get("dt_start") or {}),
             "tc_page": dict(data.get("tc_page") or {}),
@@ -262,7 +282,7 @@ def load_state():
             "sent_hashes": list(data.get("sent_hashes") or []),
         }
     except Exception:  # noqa: BLE001 - fresh start on any state problem
-        return {"seen": set(), "sent_ids": [], "dt_start": {}, "tc_page": {}, "wh_page": {}, "pp_offset": {}, "v_streak": 0, "sg_start": {}, "so360_sn": {}, "pj_idx": {}, "rh_idx": {}, "wc_cont": {}, "bu_page": {}, "iso_page": {}, "xw_idx": {}, "ax_idx": 0, "y25384_idx": {}, "sent_hashes": []}
+        return {"seen": {}, "sent_ids": [], "dt_start": {}, "tc_page": {}, "wh_page": {}, "pp_offset": {}, "v_streak": 0, "sg_start": {}, "so360_sn": {}, "pj_idx": {}, "rh_idx": {}, "wc_cont": {}, "bu_page": {}, "iso_page": {}, "xw_idx": {}, "ax_idx": 0, "y25384_idx": {}, "sent_hashes": []}
 
 
 def save_state(state):
@@ -270,7 +290,7 @@ def save_state(state):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(
             {
-                "seen": sorted(state["seen"])[-1000:],
+                "seen": list(state["seen"].keys())[-5000:],
                 "sent_ids": list(state["sent_ids"])[-200:],
                 "dt_start": state["dt_start"],
                 "tc_page": state["tc_page"],
@@ -287,7 +307,7 @@ def save_state(state):
                 "xw_idx": state.get("xw_idx", {}),
                 "ax_idx": state.get("ax_idx", 0),
                 "y25384_idx": state.get("y25384_idx", {}),
-                "sent_hashes": list(state.get("sent_hashes") or [])[-500:],
+                "sent_hashes": list(state.get("sent_hashes") or [])[-2000:],
             },
             f,
         )
@@ -668,6 +688,10 @@ def fetch_wikimedia(category, gcmcontinue=None):
         title = (pg.get("title") or "").replace("File:", "").strip()
         if blocked_text(title):
             continue
+        # 2026-12-05 用户：不要推外国人。Wikimedia 文件名多是英文（如 Redhead），
+        # 英文标题的基本是外国内容；只留中文标题的（中文模特的中文档名）。
+        if not _has_cjk(title):
+            continue
         items.append(("wc:" + img, title, img,
                       "https://commons.wikimedia.org/"))
     nxt = ((payload.get("continue") or {}).get("gcmcontinue"))
@@ -1025,6 +1049,15 @@ def classify_image(data):
     w, h = image.size
     if min(w, h) < 500:
         return False, "too-small %dx%d" % (w, h), 0.0
+    # Ingest gateway (2026-12-07): block long screenshots / text strips and
+    # heavily-compressed junk before CLIP. Thresholds kept mild on purpose
+    # (doc suggested 720px/80KB/0.45-2.4 — that would cut real volume;
+    # tighten later only with measured per-source data).
+    if len(data) < 25000:
+        return False, "tiny-file %dB" % len(data), 0.0
+    aspect = h / float(w)
+    if aspect > 2.6 or aspect < 0.4:
+        return False, "bad-aspect %.2f %dx%d" % (aspect, w, h), 0.0
     sharp = sharpness_score(image)
     if sharp is not None and sharp < MIN_SHARPNESS:
         return False, "blurry sharpness %.1f" % sharp, sharp
@@ -1067,10 +1100,13 @@ def classify_image(data):
     creepy = float(probs[8].item())
     lowqual = float(probs[9].item())
     ai_gen = float(probs[11].item())
+    tutorial = float(probs[12].item())
     if anime >= 0.20:
         return False, "anime %.2f" % anime, anime
     if illustration >= 0.20:
         return False, "illustration %.2f" % illustration, illustration
+    if tutorial >= 0.30:
+        return False, "tutorial %.2f" % tutorial, tutorial
     if faceless >= 0.6:
         return False, "faceless %.2f" % faceless, faceless
     if watermark >= 0.40:
@@ -1225,6 +1261,36 @@ def _is_duplicate(hash_value, sent_hashes, max_dist=5):
     return False
 
 
+# Cross-channel dedup (2026-12-06, user: duplicate image still pushed).
+# The bot only knew its own sent hashes, so a picture already pushed by
+# XHS/Weibo/Xiuren (different hash stores on the Tencent server) could
+# be re-pushed by the bot from a 360/Sogou search. A sync job merges the
+# three server-side .pushed_hashes.json files into
+# /home/container/.shared_hashes.json (JSON list of ints); the bot checks
+# every candidate against that union too. The file is best-effort: if it
+# is missing or unreadable the bot just falls back to its own store.
+SHARED_HASHES_PATH = "/home/container/.shared_hashes.json"
+_shared_hashes_cache = {"mtime": None, "hashes": set()}
+
+
+def _load_shared_hashes():
+    try:
+        mtime = os.path.getmtime(SHARED_HASHES_PATH)
+    except OSError:
+        return set()
+    if _shared_hashes_cache["mtime"] == mtime:
+        return _shared_hashes_cache["hashes"]
+    try:
+        with open(SHARED_HASHES_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        hashes = {int(h) for h in data}
+    except Exception:  # noqa: BLE001 - corrupt file: fall back to own store
+        return set()
+    _shared_hashes_cache["mtime"] = mtime
+    _shared_hashes_cache["hashes"] = hashes
+    return hashes
+
+
 def send_items(items, cfg, state, drip):
     """Send accepted images one by one, a few minutes apart (drip mode).
 
@@ -1241,20 +1307,39 @@ def send_items(items, cfg, state, drip):
     """
     seen = state["seen"]
     clf = _classifier
+    # Cross-channel dedup: hashes already pushed by XHS/Weibo/Xiuren
+    # (synced into .shared_hashes.json). Loaded once per pool.
+    shared_hashes = _load_shared_hashes()
     sent = 0
     for guid, title, img_url, referer in items:
         if guid in seen:
             continue
+        # 2026-12-05 用户：不要推外国人、不要推纯文字介绍。标题里一个中文字都没有的，
+        # 基本是外国内容（英文标题如 Redhead），直接跳过。随机 API 的标题只是接口名
+        #（eyabc/xxapi/sjimg/btstu/atusu），不算标题，放过。
+        _RAPI_PREFIX = ("ey:", "xx:", "sj:", "bt:", "at:")
+        if not guid.startswith(_RAPI_PREFIX) and not _has_cjk(title or ""):
+            log("skip non-CJK title (foreign?): %s" % (title[:60] or guid[:60]))
+            seen[guid] = 1
+            save_state(state)
+            continue
+        # 2026-12-05 用户：标题带“欧美”的都不要（外国女人）。各抓取器虽已查
+        # blocked_text，这里再兜底一次，漏网的标题到这里也被拦下。
+        if blocked_text(title or ""):
+            log("skip blocked title: %s" % (title[:60] or guid[:60]))
+            seen[guid] = 1
+            save_state(state)
+            continue
         if clf is None and guid.startswith("dt:"):
             log("skip duitang without classifier: %s" % guid[:60])
-            seen.add(guid)
+            seen[guid] = 1
             save_state(state)
             continue
         try:
             photo, filename, ctype = download_image(img_url, referer or None)
         except Exception as exc:  # noqa: BLE001 - bad image, skip it for good
             log("download failed %s: %s" % (guid[:60], exc))
-            seen.add(guid)
+            seen[guid] = 1
             save_state(state)
             continue
         # Content dedup (2026-12-04, user: no duplicate images): the old
@@ -1262,9 +1347,9 @@ def send_items(items, cfg, state, drip):
         # different source slipped through. A dHash of the pixels catches
         # it. Checked before CLIP so a dup never costs an inference.
         photo_hash = _dhash(photo)
-        if _is_duplicate(photo_hash, state.get("sent_hashes") or []):
+        if _is_duplicate(photo_hash, state.get("sent_hashes") or []) or _is_duplicate(photo_hash, shared_hashes):
             log("skip duplicate image (dHash): %s" % guid[:50])
-            seen.add(guid)
+            seen[guid] = 1
             save_state(state)
             continue
         if clf is not None:
@@ -1272,12 +1357,12 @@ def send_items(items, cfg, state, drip):
                 ok, label, prob = classify_image(photo)
             except Exception as exc:  # noqa: BLE001 - a broken image is not a photo
                 log("classify failed %s: %s" % (guid[:60], exc))
-                seen.add(guid)
+                seen[guid] = 1
                 save_state(state)
                 continue
             log("filter %s: %s %.2f" % (guid[:50], label, prob))
             if not ok:
-                seen.add(guid)
+                seen[guid] = 1
                 save_state(state)
                 continue
         # Orientation: portrait first. A landscape image goes out only
@@ -1287,7 +1372,7 @@ def send_items(items, cfg, state, drip):
         orient = image_orientation(photo)
         if orient == "h" and state.get("v_streak", 0) < 2:
             log("skip landscape (portrait streak %d): %s" % (state.get("v_streak", 0), guid[:50]))
-            seen.add(guid)
+            seen[guid] = 1
             save_state(state)
             continue
         try:
@@ -1296,7 +1381,7 @@ def send_items(items, cfg, state, drip):
             log("send failed %s: %s" % (guid[:60], exc))
             break
         if mid:
-            state["seen"].add(guid)
+            state["seen"][guid] = 1
             if photo_hash is not None:
                 state.setdefault("sent_hashes", []).append(photo_hash)
             state["sent_ids"].append(mid)
@@ -1411,31 +1496,14 @@ def build_pool(cfg, state):
         pool.extend(items[:5])
         state["dt_start"][keyword] = (start + 20) % 100
         save_state(state)
-    for tag in cfg["tuchong_tags"]:
-        page = int(state["tc_page"].get(tag) or 1)
-        try:
-            items = fetch_tuchong(tag, page)
-        except Exception as exc:  # noqa: BLE001 - one bad tag must not stop others
-            log("tuchong failed %s: %s" % (tag, exc))
-            continue
-        log("tuchong %s page %d: %d items" % (tag, page, len(items)))
-        pool.extend(items[:4])
-        state["tc_page"][tag] = page % 3 + 1
-        save_state(state)
+    # Tuchong REMOVED 2026-12-07: container IP blocked, always 0 items and
+    # burned a fetch timeout every pool build. Revive only via a mainland /
+    # residential egress route if one is ever set up.
     # Wallhaven REMOVED 2026-12-04 ~14:05 (user: no foreign women, Chinese
     # only). It was restored 2026-12-03 ("不是说一刀卡死") but the user
     # reversed that on 2026-12-04: foreign models are now excluded entirely.
-    for tag in cfg["pornpics_tags"]:
-        offset = int(state["pp_offset"].get(tag) or 0)
-        try:
-            items = fetch_pornpics(tag, offset)
-        except Exception as exc:  # noqa: BLE001 - one bad tag must not stop others
-            log("pornpics failed %s: %s" % (tag, exc))
-            continue
-        log("pornpics %s offset %d: %d items" % (tag, offset, len(items)))
-        pool.extend(items[:4])
-        state["pp_offset"][tag] = (offset + 20) % 220
-        save_state(state)
+    # Pornpics REMOVED 2026-12-07: age gate blocks the container and the
+    # content skews foreign (user: no foreign women). Dead source.
     for feed_url in cfg["feeds"]:
         try:
             data, _ctype = fetch_bytes(feed_url)
@@ -1447,7 +1515,9 @@ def build_pool(cfg, state):
         pool.extend(items[:4])
     # 4chan REMOVED 2026-12-04 ~14:05 (user: no foreign women, Chinese only).
     # It was restored 2026-12-03 but the user reversed that on 2026-12-04.
-    for query in cfg["sogou_queries"]:
+    # Korean allowed since 2026-12-07 (user rule change); other foreign
+    # women still excluded.
+    for query in list(cfg["sogou_queries"]) + ["韩国美女写真"]:
         start = int(state["sg_start"].get(query) or 0)
         try:
             items = fetch_sogou(query, start)
@@ -1458,7 +1528,7 @@ def build_pool(cfg, state):
         pool.extend(items[:8])
         state["sg_start"][query] = (start + 10) % 100
         save_state(state)
-    for query in cfg["so360_queries"]:
+    for query in list(cfg["so360_queries"]) + ["韩国女星写真"]:
         sn = int(state["so360_sn"].get(query) or 0)
         try:
             items = fetch_360(query, sn)
@@ -1531,17 +1601,8 @@ def build_pool(cfg, state):
     pool.extend(items[:8])
     state["ax_idx"] = int(state.get("ax_idx") or 0) + 1
     save_state(state)
-    # 秀人网本站 xiuren.com (added 2026-12-04, user request; HTTP only).
-    # If it returns 0 items the site blocks the container too — drop it then.
-    try:
-        items = fetch_xiuren(int(state.get("xr_idx") or 0))
-    except Exception as exc:  # noqa: BLE001 - xiuren down must not stop the run
-        log("xiuren failed: %s" % exc)
-        items = []
-    log("xiuren idx %d: %d items" % (int(state.get("xr_idx") or 0), len(items)))
-    pool.extend(items[:8])
-    state["xr_idx"] = int(state.get("xr_idx") or 0) + 1
-    save_state(state)
+    # xiuren.com REMOVED 2026-12-07: datacenter IP returns empty, never
+    # confirmed working. Dead source (xiurenwu/axiuren cover this family).
     for brand in cfg["y25384_brands"]:
         idx = int(state["y25384_idx"].get(brand) or 0)
         try:

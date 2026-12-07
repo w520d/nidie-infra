@@ -108,6 +108,10 @@ def note_folders():
     if not os.path.isdir(MEDIA):
         return out
     for root, _dirs, files in os.walk(MEDIA):
+        # 跳过临时/隐藏文件夹：CLIP 拒掉的图暂存在 .tmp_* 里，绝不能推出去
+        _dirs[:] = [d for d in _dirs if not d.startswith(".")]
+        if os.path.basename(root).startswith("."):
+            continue
         imgs = sorted(
             os.path.join(root, n) for n in files
             if n.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
@@ -134,6 +138,9 @@ def send_album(folder, imgs):
         media = []
         fps = []
         for i, path in enumerate(chunk):
+            if not os.path.exists(path):
+                print(f"    跳过缺失文件 {os.path.basename(path)}", flush=True)
+                continue
             key = f"p{i}"
             fp = open(path, "rb")
             fps.append(fp)
@@ -142,6 +149,11 @@ def send_album(folder, imgs):
             if start == 0 and i == 0:
                 item["caption"] = author
             media.append(item)
+        if not media:
+            print("    本组图片全部缺失，跳过", flush=True)
+            for fp in fps:
+                fp.close()
+            continue
         try:
             url = RELAY_URL if RELAY_URL else f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup"
             headers = {"X-Push-Key": PUSH_KEY} if PUSH_KEY else {}

@@ -23,6 +23,7 @@
 import json
 import os
 import random
+import re
 import sys
 import time
 
@@ -53,13 +54,26 @@ SUBP = os.getenv("WEIBO_SUBP", "")
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 14_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0.3 Mobile/15E148 Safari/604.1"
 API = "https://m.weibo.cn/api/container/getIndex"
 
-# 与小红书同一套 14 词轮换
-ROTATION = ["瑜伽裤穿搭", "健身穿搭", "美女", "黑色穿搭", "韩系穿搭", "旗袍",
-            "连衣裙穿搭", "街拍", "瑜伽穿搭", "白色穿搭", "日系穿搭", "吊带裙穿搭",
-            "性感辣妹", "跑步穿搭"]
+# 明星名（已验证）与用户词库新词交错轮换，共 30 词
+ROTATION = [
+            "杨紫", "黑色穿搭", "韩系穿搭",
+            "刘亦菲", "连衣裙穿搭", "旗袍",
+            "杨幂", "街拍", "韩国女星",
+            "性感辣妹", "赵丽颖", "复古穿搭",
+            "法式穿搭", "迪丽热巴", "美女穿搭",
+            "港风", "明星街拍", "金智秀",
+            "御姐", "气质美女", "女星写真",
+            "轻熟女", "辣妹", "瑜伽裤穿搭",
+            "氛围感美女", "纯欲风", "裴珠泫",
+            "健身穿搭", "古风", "瑜伽穿搭",
+            "美女", "白色穿搭", "日系穿搭",
+            "林允儿"]
 
 MIN_DIM = 500
 MIN_SHARPNESS = 250.0
+
+# 平台生成的无关帖子（不含真人照片，下载了也会被 CLIP 拒掉）：直接跳过不下载
+BLOCK_TEXT = ["那年今天", "周年庆", "微博周年", "扫码验证", "扫码关注", "抽奖", "转发抽奖", "关注抽奖", "欧美", "日本女星", "日星", "泰国女星", "泰星"]
 
 
 def _sharpness(path):
@@ -76,19 +90,17 @@ def _sharpness(path):
 
 
 # ---- CLIP 过滤（与 Nodaroo 机器人同一套标签/阈值）----
+# ---- CLIP 过滤（2026-12-05 改为 4 标签，与小红书同一套）----
+# 旧 12 标签里“水印”和“普通随手拍”会抢走美女标签的胜出，导致好图全被毙掉。
+# 水印不再用标签判断（用户：质量高的话可以带水印），质量由清晰度/尺寸门槛保证。
 _CLIP_LABELS = [
     "a photograph of a beautiful woman",       # 0 须胜出且 >= 0.35
     "a photograph of a man",                    # 1
-    "an anime style image",                     # 2 硬拒 >= 0.20
-    "a digital illustration or artwork",        # 3 硬拒 >= 0.20
-    "a movie poster with text",                 # 4
-    "a landscape or object photo",              # 5
-    "a faceless person",                        # 6 硬拒 >= 0.6
-    "an image with a watermark",                # 7 仅参考，不拒（用户：有水印也可以）
-    "a creepy or disturbing image",             # 8 硬拒 >= 0.5
-    "a low-quality blurry image",               # 9 硬拒 >= 0.5
-    "an ordinary casual outfit snapshot",       # 10
-    "an AI-generated image of a woman",         # 11 硬拒 >= 0.20
+    "an AI-generated image of a woman",         # 2 硬拒 >= 0.20
+    "an anime style image",                     # 3 硬拒 >= 0.20
+    "a printed magazine page full of text",     # 4 硬拒 >= 0.30（杂志封面/满版文字）
+    "a text-only image with no person in it",   # 5 硬拒 >= 0.30（纯文字图，无真人）
+    "a tutorial or how-to image with text instructions",  # 6 硬拒 >= 0.30（教程/科普图）
 ]
 _CLIP = {"model": None, "proc": None, "tried": False}
 
@@ -128,16 +140,21 @@ def _clip_filter(paths):
                     logits = (vf @ tf.T) * model.logit_scale.exp()
                     probs = torch.softmax(logits, dim=-1)[0].tolist()
                 best = max(range(len(probs)), key=lambda i: probs[i])
-                # 硬拒
-                if probs[2] >= 0.20 or probs[3] >= 0.20:
-                    print(f"    CLIP 拒 {os.path.basename(p)}：动漫/插画 {max(probs[2], probs[3]):.2f}", flush=True)
+                # 硬拒：AI / 动漫（水印、随手拍标签已去掉，见上）
+                if probs[2] >= 0.20:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：AI {probs[2]:.2f}", flush=True)
                     continue
-                # 水印不拒（用户：部分有水印也可以，质量高就行）
-                if probs[11] >= 0.20:
-                    print(f"    CLIP 拒 {os.path.basename(p)}：AI {probs[11]:.2f}", flush=True)
+                if probs[3] >= 0.20:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：动漫 {probs[3]:.2f}", flush=True)
                     continue
-                if probs[6] >= 0.6 or probs[8] >= 0.5 or probs[9] >= 0.5:
-                    print(f"    CLIP 拒 {os.path.basename(p)}：faceless/creepy/低质", flush=True)
+                if probs[4] >= 0.30:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：杂志文字 {probs[4]:.2f}", flush=True)
+                    continue
+                if probs[5] >= 0.30:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：纯文字图 {probs[5]:.2f}", flush=True)
+                    continue
+                if probs[6] >= 0.30:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：教程图 {probs[6]:.2f}", flush=True)
                     continue
                 if best != 0 or probs[0] < 0.35:
                     print(f"    CLIP 拒 {os.path.basename(p)}：美女标签 {probs[0]:.2f}（最高是 {best}）", flush=True)
@@ -326,6 +343,12 @@ def _download_posts(chosen, count):
     saved_notes = 0
     saved_imgs = 0
     for p in chosen:
+        # 跳过平台生成的无关帖子（那年今天/抽奖/扫码等，无真人照片）
+        raw_text = p.get("text") or ""
+        clean_text = re.sub(r"<[^>]+>", "", raw_text)
+        if any(b in clean_text for b in BLOCK_TEXT):
+            print(f"  跳过平台帖 {clean_text[:20]}", flush=True)
+            continue
         author = (p.get("user") or {}).get("screen_name", "weibo").strip() or "weibo"
         mid = str(p.get("mid") or p.get("id") or "")
         # 文件夹名只留安全字符

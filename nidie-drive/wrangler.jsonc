@@ -1,0 +1,24 @@
+{
+  // Deployment is done by the main agent through the Cloudflare API.
+  // This file documents bindings for local dev (wrangler dev --local).
+  "name": "nidie-drive",
+  "main": "dist/worker.js",
+  "compatibility_date": "2024-11-01",
+  "r2_buckets": [
+    { "binding": "DRIVE", "bucket_name": "nidie-drive" }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "nidie-drive",
+      "database_id": "aff716b9-1614-4882-b832-31a8f2581af5",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "TURNSTILE_ENABLED": "false"
+  }
+  // Secrets (wrangler secret put / API secret_text bindings):
+  //   ADMIN_USERNAME, ADMIN_PASSWORD, JWT_SECRET
+  //   Optional: TURNSTILE_SITE_KEY, TURNSTILE_SECRET
+}
