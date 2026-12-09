@@ -191,7 +191,8 @@ def _next_keyword():
             st = json.load(open(STATE, encoding="utf-8"))
         except Exception:
             pass
-    idx = int(st.get("index", 0)) % len(ROTATION)
+    st = _as_dict(st)
+    idx = int(st.get("index", 0) or 0) % len(ROTATION)
     kw = ROTATION[idx]
     st["index"] = (idx + 1) % len(ROTATION)
     st["last"] = kw
@@ -223,12 +224,12 @@ def _search(keyword, page):
         j = r.json()
     except Exception:
         return None, "NOT_JSON"
-    if not j.get("ok"):
+    if not isinstance(j, dict) or not j.get("ok"):
         return None, "API_NOT_OK"
     posts = []
-    for c in j.get("data", {}).get("cards", []):
-        mb = c.get("mblog")
-        if mb:
+    for c in _as_dict(j.get("data")).get("cards") or []:
+        mb = _as_dict(c).get("mblog")
+        if isinstance(mb, dict) and mb:
             posts.append(mb)
     return posts, "OK"
 
@@ -247,12 +248,12 @@ def _user_timeline(uid, page=1):
         j = r.json()
     except Exception:
         return None, "NOT_JSON"
-    if not j.get("ok"):
+    if not isinstance(j, dict) or not j.get("ok"):
         return None, "API_NOT_OK"
     posts = []
-    for c in j.get("data", {}).get("cards", []):
-        mb = c.get("mblog")
-        if mb:
+    for c in _as_dict(j.get("data")).get("cards") or []:
+        mb = _as_dict(c).get("mblog")
+        if isinstance(mb, dict) and mb:
             posts.append(mb)
     return posts, "OK"
 
@@ -277,10 +278,11 @@ def _next_account():
             st = json.load(open(ACCOUNT_STATE, encoding="utf-8"))
         except Exception:
             pass
-    idx = int(st.get("index", 0)) % len(accs)
+    st = _as_dict(st)
+    idx = int(st.get("index", 0) or 0) % len(accs)
     acc = accs[idx]
     st["index"] = (idx + 1) % len(accs)
-    st["last"] = acc.get("name", "")
+    st["last"] = _as_dict(acc).get("name", "")
     with open(ACCOUNT_STATE, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False)
     return acc, idx
@@ -305,7 +307,7 @@ def main():
             print("失效" if status == "LOGIN_EXPIRED" else "SEARCH_FAIL", flush=True)
             return
         print(f"  主页第 1 页：{len(posts)} 条", flush=True)
-        with_pics = [p for p in posts if p.get("pics")]
+        with_pics = [p for p in posts if isinstance(p, dict) and p.get("pics")]
         _download_posts(with_pics[:count], count)
         return
     count = int(sys.argv[1]) if len(sys.argv) > 1 else _default_count()
@@ -330,10 +332,48 @@ def main():
         time.sleep(random.uniform(3, 6))
 
     # 只要带图的帖子，按顺序取 count 条
-    with_pics = [p for p in got_posts if p.get("pics")]
+    with_pics = [p for p in got_posts if isinstance(p, dict) and p.get("pics")]
     chosen = with_pics[:count]
     print(f"带图帖子 {len(with_pics)} 条，取 {len(chosen)} 条", flush=True)
     _download_posts(chosen, count)
+
+
+
+def _as_dict(v):
+    return v if isinstance(v, dict) else {}
+
+
+def _pic_url(pic):
+    """从 pics 元素取图片 URL，兼容 dict / URL 字符串 / JSON 字符串 / 嵌套列表。
+
+    微博接口 pics 元素形态不稳定：通常是 {"large": {"url": ...}, "url": ...}，
+    偶尔是纯 URL 字符串（2026-12-08 09:00 轮因此崩溃）。取不到返回 ""，绝不抛异常。
+    """
+    try:
+        if isinstance(pic, dict):
+            large = pic.get("large")
+            if isinstance(large, dict) and large.get("url"):
+                return str(large["url"])
+            if isinstance(large, str) and large.startswith("http"):
+                return large
+            url = pic.get("url")
+            return str(url) if url else ""
+        if isinstance(pic, str):
+            s = pic.strip()
+            if s.startswith("http"):
+                return s
+            if s.startswith("{") or s.startswith("["):
+                return _pic_url(json.loads(s))
+            return ""
+        if isinstance(pic, (list, tuple)):
+            for item in pic:
+                url = _pic_url(item)
+                if url:
+                    return url
+            return ""
+    except Exception:
+        return ""
+    return ""
 
 
 def _download_posts(chosen, count):
@@ -343,73 +383,83 @@ def _download_posts(chosen, count):
     saved_notes = 0
     saved_imgs = 0
     for p in chosen:
-        # 跳过平台生成的无关帖子（那年今天/抽奖/扫码等，无真人照片）
-        raw_text = p.get("text") or ""
-        clean_text = re.sub(r"<[^>]+>", "", raw_text)
-        if any(b in clean_text for b in BLOCK_TEXT):
-            print(f"  跳过平台帖 {clean_text[:20]}", flush=True)
-            continue
-        author = (p.get("user") or {}).get("screen_name", "weibo").strip() or "weibo"
-        mid = str(p.get("mid") or p.get("id") or "")
-        # 文件夹名只留安全字符
-        safe_author = "".join(ch for ch in author if ch.isalnum() or ch in ("_", "-", " "))
-        folder = os.path.join(MEDIA, f"{safe_author}_{mid}")
-        os.makedirs(folder, exist_ok=True)
-        kept_paths = []
-        for i, pic in enumerate(p.get("pics") or []):
-            url = ((pic.get("large") or {}).get("url")) or pic.get("url") or ""
-            if not url or url in seen_urls:
+        try:
+            # 跳过平台生成的无关帖子（那年今天/抽奖/扫码等，无真人照片）
+            raw_text = p.get("text") if isinstance(p.get("text"), str) else ""
+            clean_text = re.sub(r"<[^>]+>", "", raw_text)
+            if any(b in clean_text for b in BLOCK_TEXT):
+                print(f"  跳过平台帖 {clean_text[:20]}", flush=True)
                 continue
-            try:
-                rr = requests.get(url, headers=dl_headers, timeout=15)
-                if rr.status_code != 200 or len(rr.content) < 20000:
+            author = str(_as_dict(p.get("user")).get("screen_name") or "weibo").strip() or "weibo"
+            mid = str(p.get("mid") or p.get("id") or "")
+            # 文件夹名只留安全字符
+            safe_author = "".join(ch for ch in author if ch.isalnum() or ch in ("_", "-", " "))
+            folder = os.path.join(MEDIA, f"{safe_author}_{mid}")
+            os.makedirs(folder, exist_ok=True)
+            kept_paths = []
+            pics = p.get("pics") or []
+            if isinstance(pics, (str, dict)):
+                pics = [pics]
+            elif not isinstance(pics, (list, tuple)):
+                pics = []
+            for i, pic in enumerate(pics):
+                url = _pic_url(pic)
+                if not url or url in seen_urls:
                     continue
-                ext = ".jpg"
-                if ".png" in url:
-                    ext = ".png"
-                elif ".webp" in url:
-                    ext = ".webp"
-                fp = os.path.join(folder, f"image_{i + 1}{ext}")
-                with open(fp, "wb") as f:
-                    f.write(rr.content)
-                # 过滤：尺寸 + 清晰度
                 try:
-                    from PIL import Image
-                    im = Image.open(fp)
-                    if min(im.size) < MIN_DIM:
-                        os.remove(fp)
+                    rr = requests.get(url, headers=dl_headers, timeout=15)
+                    if rr.status_code != 200 or len(rr.content) < 20000:
                         continue
-                except Exception:
-                    pass
-                sh = _sharpness(fp)
-                if 0 <= sh < MIN_SHARPNESS:
-                    os.remove(fp)
-                    continue
-                seen_urls.add(url)
-                kept_paths.append(fp)
-            except Exception:
-                continue
-        # CLIP 过滤（水印不拒，AI/动漫拒）：有模型时生效，未装好时原样通过
-        n = 0
-        if kept_paths:
-            ok_paths = _clip_filter(kept_paths)
-            for fp in kept_paths:
-                if fp not in ok_paths:
+                    ext = ".jpg"
+                    if ".png" in url:
+                        ext = ".png"
+                    elif ".webp" in url:
+                        ext = ".webp"
+                    fp = os.path.join(folder, f"image_{i + 1}{ext}")
+                    with open(fp, "wb") as f:
+                        f.write(rr.content)
+                    # 过滤：尺寸 + 清晰度
                     try:
-                        os.remove(fp)
+                        from PIL import Image
+                        im = Image.open(fp)
+                        if min(im.size) < MIN_DIM:
+                            os.remove(fp)
+                            continue
                     except Exception:
                         pass
-            n = len(ok_paths)
-        if n > 0:
-            saved_notes += 1
-            saved_imgs += n
-            print(f"  {safe_author} ({mid}): {n} 张", flush=True)
-        else:
-            try:
-                os.rmdir(folder)
-            except Exception:
-                pass
-        time.sleep(random.uniform(2, 4))
+                    sh = _sharpness(fp)
+                    if 0 <= sh < MIN_SHARPNESS:
+                        os.remove(fp)
+                        continue
+                    seen_urls.add(url)
+                    kept_paths.append(fp)
+                except Exception:
+                    continue
+            # CLIP 过滤（水印不拒，AI/动漫拒）：有模型时生效，未装好时原样通过
+            n = 0
+            if kept_paths:
+                ok_paths = _clip_filter(kept_paths)
+                for fp in kept_paths:
+                    if fp not in ok_paths:
+                        try:
+                            os.remove(fp)
+                        except Exception:
+                            pass
+                n = len(ok_paths)
+            if n > 0:
+                saved_notes += 1
+                saved_imgs += n
+                print(f"  {safe_author} ({mid}): {n} 张", flush=True)
+            else:
+                try:
+                    os.rmdir(folder)
+                except Exception:
+                    pass
+            time.sleep(random.uniform(2, 4))
+        except Exception as e:
+            # 单条帖子解析/下载异常只跳过该条，绝不整轮崩（2026-12-08 pic=str 教训）
+            print(f"  跳过异常帖子: {type(e).__name__}: {e}", flush=True)
+            continue
 
     _save_seen_urls(seen_urls)
     print(f"SEARCH_OK: {saved_notes} 条笔记，{saved_imgs} 张图", flush=True)

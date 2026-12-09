@@ -80,6 +80,27 @@ def _dhash(path):
         return None
 
 
+def _is_text_card(path):
+    """纯文字卡片启发式（2026-12-08 漏推修复）：大面积单一纯色底 + 少量文字。
+    实测分离度极大：白/米白底大字图 浅色像素占比>=0.97、主色占比>=0.96；
+    正常照片样本 浅色占比<=0.16、主色占比<=0.17。阈值取中间偏保守，
+    不误杀正常照片（含白底棚拍：人物占画面，主色占比远低于 0.75）。"""
+    try:
+        from PIL import Image
+        from collections import Counter
+        im = Image.open(path).convert("RGB")
+        im.thumbnail((256, 256))
+        px = list(im.get_flattened_data())
+        n = len(px)
+        if not n:
+            return False
+        light = sum(1 for r, g, b in px if r >= 235 and g >= 235 and b >= 235) / n
+        dom = Counter((r // 16, g // 16, b // 16) for r, g, b in px).most_common(1)[0][1] / n
+        return (light >= 0.85 and dom >= 0.75) or dom >= 0.90
+    except Exception:
+        return False
+
+
 def _ham(a, b):
     return bin(a ^ b).count("1")
 
@@ -207,6 +228,15 @@ def main():
         # 内容去重：先算每张图的指纹，跳过已推过的
         fresh = []
         for p in imgs:
+            if _is_text_card(p):
+                # 推送端兜底（2026-12-08）：纯文字图绝不推出，删文件并记录防重扫
+                print(f"    拦下纯文字图 {os.path.basename(p)}，不推", flush=True)
+                sent.add(p)
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+                continue
             h = _dhash(p)
             if _is_dup_hash(h):
                 skipped_dup += 1

@@ -78,6 +78,27 @@ _IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 MIN_DIM = 500
 
 
+def _is_text_card(path):
+    """纯文字卡片启发式（2026-12-08 漏推修复）：大面积单一纯色底 + 少量文字。
+    实测分离度极大：白/米白底大字图 浅色像素占比>=0.97、主色占比>=0.96；
+    正常照片样本 浅色占比<=0.16、主色占比<=0.17。阈值取中间偏保守，
+    不误杀正常照片（含白底棚拍：人物占画面，主色占比远低于 0.75）。"""
+    try:
+        from PIL import Image
+        from collections import Counter
+        im = Image.open(path).convert("RGB")
+        im.thumbnail((256, 256))
+        px = list(im.get_flattened_data())
+        n = len(px)
+        if not n:
+            return False
+        light = sum(1 for r, g, b in px if r >= 235 and g >= 235 and b >= 235) / n
+        dom = Counter((r // 16, g // 16, b // 16) for r, g, b in px).most_common(1)[0][1] / n
+        return (light >= 0.85 and dom >= 0.75) or dom >= 0.90
+    except Exception:
+        return False
+
+
 def _clip_filter(paths):
     """返回通过 CLIP 的图片路径子集。CLIP 未装好时返回原样（不过滤），并打印提示。"""
     if not _CLIP["tried"]:
@@ -93,7 +114,7 @@ def _clip_filter(paths):
             print(f"  CLIP 未装好，跳过美女过滤（{type(e).__name__}）", flush=True)
             _CLIP["model"] = None
     if _CLIP["model"] is None:
-        return list(paths)
+        return [p for p in paths if not _is_text_card(p)]
     try:
         import torch
         from PIL import Image
@@ -104,6 +125,9 @@ def _clip_filter(paths):
             tf = tf / tf.norm(dim=-1, keepdim=True)
         kept = []
         for p in paths:
+            if _is_text_card(p):
+                print(f"    CLIP 拒 {os.path.basename(p)}：纯文字图（纯色底启发式）", flush=True)
+                continue
             try:
                 im = Image.open(p).convert("RGB")
                 if min(im.size) < MIN_DIM:
@@ -125,7 +149,7 @@ def _clip_filter(paths):
                 if best == 3:
                     print(f"    CLIP 拒 {os.path.basename(p)}：动漫 {probs[3]:.2f}", flush=True)
                     continue
-                if best == 4:
+                if best == 4 or probs[4] >= 0.30:
                     print(f"    CLIP 拒 {os.path.basename(p)}：纯文字图 {probs[4]:.2f}", flush=True)
                     continue
                 if probs[5] >= 0.30:
@@ -136,11 +160,15 @@ def _clip_filter(paths):
                     continue
                 kept.append(p)
             except Exception:
-                kept.append(p)
+                # 单图异常不再无条件放行：纯文字卡片照样拦，其余保留保量
+                if _is_text_card(p):
+                    print(f"    CLIP 拒 {os.path.basename(p)}：纯文字图（异常兜底）", flush=True)
+                else:
+                    kept.append(p)
         return kept
     except Exception as e:
         print(f"  CLIP 出错，跳过本批过滤（{type(e).__name__}）", flush=True)
-        return list(paths)
+        return [p for p in paths if not _is_text_card(p)]
 
 
 def _folder_max_mtime(folder):
@@ -210,11 +238,10 @@ def _beauty_filter_new_notes(before):
             for f in sorted(files):
                 if os.path.splitext(f)[1].lower() in _IMG_EXTS:
                     fp = os.path.join(root, f)
-                    try:
-                        if os.path.getsize(fp) > 20000:
-                            imgs.append(fp)
-                    except OSError:
-                        pass
+                    # 2026-12-08 漏推根因：原 >20000 字节门槛把白底文字图
+                    # （WebP 仅 5-10KB）排除在过滤之外，整条笔记直接进队列。
+                    # 现在所有图片都进过滤，不再按文件大小跳过。
+                    imgs.append(fp)
         if not imgs:
             continue
         kept = _clip_filter(imgs)

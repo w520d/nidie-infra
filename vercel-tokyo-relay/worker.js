@@ -123,6 +123,12 @@ export default {
       if (path === '/') return homePage();
       const seg = path.split('/')[1];
 
+      // URnetwork Clash subscription (unguessable path; YAML in env binding).
+      if (path === '/ur-0af9408eb434afc6/clash.yaml') {
+        if (!env.UR_CLASH_YAML) return new Response('Not configured', { status: 500 });
+        return yamlResponse(env.UR_CLASH_YAML);
+      }
+
       // Combined subscription: all Vercel regions + jiedian + Miami.
       if (path === '/api/sub' || path === '/api/sub.yaml') {
         if (!uuid) return new Response('UUID not configured', { status: 500 });

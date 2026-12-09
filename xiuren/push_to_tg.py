@@ -138,6 +138,9 @@ def send_album(folder, imgs):
         media = []
         fps = []
         for i, path in enumerate(chunk):
+            if not os.path.exists(path):
+                print(f"    跳过缺失文件 {os.path.basename(path)}", flush=True)
+                continue
             key = f"p{i}"
             fp = open(path, "rb")
             fps.append(fp)
@@ -146,6 +149,11 @@ def send_album(folder, imgs):
             if start == 0 and i == 0:
                 item["caption"] = author
             media.append(item)
+        if not media:
+            print("    本组图片全部缺失，跳过", flush=True)
+            for fp in fps:
+                fp.close()
+            continue
         try:
             url = RELAY_URL if RELAY_URL else f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup"
             headers = {"X-Push-Key": PUSH_KEY} if PUSH_KEY else {}
