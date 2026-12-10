@@ -210,6 +210,27 @@ export default {
         return new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } });
       }
 
+      // Telegram delete relay (2026-12-09): remove a pushed message by id,
+      // same push-key auth as /tg-push. Body JSON: {chat_id, message_id}.
+      if (path === '/tg-delete' && request.method === 'POST') {
+        const tgToken = (env.TG_BOT_TOKEN || '').trim();
+        const pushKey = (env.TG_PUSH_KEY || '').trim();
+        if (!tgToken || !pushKey) return new Response('TG relay not configured', { status: 500 });
+        if (request.headers.get('X-Push-Key') !== pushKey) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        let payload;
+        try { payload = await request.json(); } catch { return new Response('Bad JSON', { status: 400 }); }
+        const res = await fetch('https://api.telegram.org/bot' + tgToken + '/deleteMessage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: payload.chat_id, message_id: payload.message_id }),
+        }).catch(() => null);
+        if (!res) return new Response('Bad Gateway', { status: 502 });
+        const text = await res.text();
+        return new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } });
+      }
+
       return new Response('Not Found', { status: 404 });
     }
 

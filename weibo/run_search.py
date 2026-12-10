@@ -101,6 +101,7 @@ _CLIP_LABELS = [
     "a printed magazine page full of text",     # 4 硬拒 >= 0.30（杂志封面/满版文字）
     "a text-only image with no person in it",   # 5 硬拒 >= 0.30（纯文字图，无真人）
     "a tutorial or how-to image with text instructions",  # 6 硬拒 >= 0.30（教程/科普图）
+    "a photograph of an elderly old woman with grey hair and wrinkles",  # 硬拒 >= 0.15（2026-12-09 老年图漏推）
 ]
 _CLIP = {"model": None, "proc": None, "tried": False}
 
@@ -152,6 +153,9 @@ def _clip_filter(paths):
                     continue
                 if probs[5] >= 0.30:
                     print(f"    CLIP 拒 {os.path.basename(p)}：纯文字图 {probs[5]:.2f}", flush=True)
+                    continue
+                if probs[7] >= 0.15:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：老年 {probs[7]:.2f}", flush=True)
                     continue
                 if probs[6] >= 0.30:
                     print(f"    CLIP 拒 {os.path.basename(p)}：教程图 {probs[6]:.2f}", flush=True)

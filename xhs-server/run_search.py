@@ -72,6 +72,7 @@ _CLIP_LABELS = [
     "an anime style image",                     # 3 胜出即拒
     "a text-only image with no person in it",   # 4 胜出即拒
     "a tutorial or how-to image with text instructions",  # 5 硬拒 >= 0.30（教程/科普图）
+    "a photograph of an elderly old woman with grey hair and wrinkles",  # 硬拒 >= 0.15（2026-12-09 老年图漏推）
 ]
 _CLIP = {"model": None, "proc": None, "tried": False}
 _IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -151,6 +152,9 @@ def _clip_filter(paths):
                     continue
                 if best == 4 or probs[4] >= 0.30:
                     print(f"    CLIP 拒 {os.path.basename(p)}：纯文字图 {probs[4]:.2f}", flush=True)
+                    continue
+                if probs[6] >= 0.15:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：老年 {probs[6]:.2f}", flush=True)
                     continue
                 if probs[5] >= 0.30:
                     print(f"    CLIP 拒 {os.path.basename(p)}：教程图 {probs[5]:.2f}", flush=True)

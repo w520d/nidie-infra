@@ -91,6 +91,7 @@ _CLIP_LABELS = [
     "a low-quality blurry image",               # 8 硬拒 >= 0.5
     "an ordinary casual outfit snapshot",       # 9
     "an AI-generated image of a woman",         # 10 硬拒 >= 0.20
+    "a photograph of an elderly old woman with grey hair and wrinkles",  # 硬拒 >= 0.15（2026-12-09 老年图漏推）
 ]
 _CLIP = {"model": None, "proc": None, "tried": False}
 
@@ -132,6 +133,9 @@ def _clip_filter(paths):
                 best = max(range(len(probs)), key=lambda i: probs[i])
                 if probs[2] >= 0.20 or probs[3] >= 0.20:
                     print(f"    CLIP 拒 {os.path.basename(p)}：动漫/插画 {max(probs[2], probs[3]):.2f}", flush=True)
+                    continue
+                if probs[11] >= 0.15:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：老年 {probs[11]:.2f}", flush=True)
                     continue
                 if probs[10] >= 0.20:
                     print(f"    CLIP 拒 {os.path.basename(p)}：AI {probs[10]:.2f}", flush=True)

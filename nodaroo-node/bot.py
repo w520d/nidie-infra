@@ -86,6 +86,10 @@ BLOCK_TEXT = [
     # 2026-12-06 19:17 用户：海滩比基尼外国女人又推了，标题“穿着泳衣的漂亮年轻女人图片素材”。
     # “图片素材”没拦到——补上图片素材和裸词“素材”（机器人标题里带“素材”几乎全是图库/素材站的老图）。
     "图片素材", "素材",
+    # 2026-12-09 用户愤怒：影子机器人实推了一张老年女性街拍。标题层先拦
+    # 老年词，视觉层另加 elderly CLIP 硬拒标签（见 CLIP_LABELS 末项）。
+    "奶奶", "老人", "老年", "婆婆", "老太太", "大妈", "阿婆", "爷爷", "老头",
+    "中老年", "退休", "银发",
 ]
 BLOCK_THREAD = [
     "teen", "young", "school", "loli", "shota", "trap", "femboy", "male",
@@ -117,6 +121,9 @@ CLIP_LABELS = [
     # 2026-12-06 19:20 用户：丝绸洗护教程图又推了（“猫师傅 gz-778899000”）。
     # 教程/科普图里有人，纯文字标签不触发；加一个教程标签做硬拒。
     "a tutorial or how-to image with text instructions",
+    # 2026-12-09: elderly woman street photo passed label 0 (no age label
+    # existed). Hard reject >= 0.15 — young women score near 0 here.
+    "a photograph of an elderly old woman with grey hair and wrinkles",
 ]
 CLIP_ACCEPT_PROB = 0.35  # raised 0.30 -> 0.35 on 2026-12-04 ~14:05 (user: bot is now the premium channel, only good-looking boutique images; XHS covers the broad stream)
 CLIP_MODEL = "openai/clip-vit-base-patch32"
@@ -1101,6 +1108,7 @@ def classify_image(data):
     lowqual = float(probs[9].item())
     ai_gen = float(probs[11].item())
     tutorial = float(probs[12].item())
+    elderly = float(probs[13].item())
     if anime >= 0.20:
         return False, "anime %.2f" % anime, anime
     if illustration >= 0.20:
@@ -1117,6 +1125,8 @@ def classify_image(data):
         return False, "low-quality %.2f" % lowqual, lowqual
     if ai_gen >= 0.20:
         return False, "ai-generated %.2f" % ai_gen, ai_gen
+    if elderly >= 0.15:
+        return False, "elderly %.2f" % elderly, elderly
     return (idx == 0 and prob >= CLIP_ACCEPT_PROB), CLIP_LABELS[idx], prob
 
 
