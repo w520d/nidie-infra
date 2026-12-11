@@ -1,12 +1,13 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-import { viteSingleFile } from 'vite-plugin-singlefile';
 
+// Frontend is hosted by Workers Static Assets (dist-app/), no longer
+// inlined into the Worker bundle.
 export default defineConfig({
-  plugins: [react(), viteSingleFile()],
+  plugins: [react()],
   build: {
     outDir: 'dist-app',
-    assetsInlineLimit: 100000000,
+    assetsInlineLimit: 4096,
     chunkSizeWarningLimit: 4096,
   },
 });

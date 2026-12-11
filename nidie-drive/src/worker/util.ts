@@ -37,7 +37,7 @@ export function validateKey(key: unknown, opts: { allowEmpty?: boolean } = {}): 
   const segments = key.split('/');
   // The recycle bin lives under .trash/ and must never be reachable through
   // the file APIs or WebDAV; internal trash code uses raw keys directly.
-  if (segments[0] === '.trash') throw new HttpError(400, '路径不合法');
+  if (segments[0] === '.trash' || segments[0] === '.thumbs') throw new HttpError(400, '路径不合法');
   segments.forEach((segment, i) => {
     if (segment === '..' || segment === '.') throw new HttpError(400, '路径包含非法片段');
     if (segment === '' && i !== segments.length - 1) {
@@ -181,7 +181,13 @@ export async function serveObject(
 
   const headers = new Headers();
   headers.set('Content-Type', contentTypeFor(key, object.httpMetadata?.contentType));
-  headers.set('Content-Disposition', contentDisposition(disposition, baseName(key)));
+  // Dangerous extensions are never rendered inline on this origin, even in
+  // preview: force attachment (CSP sandbox below is the second layer).
+  const dangerous = /\.(html?|svg|xml|xhtml|mhtml|js|mjs)$/i.test(key);
+  headers.set(
+    'Content-Disposition',
+    contentDisposition(dangerous ? 'attachment' : disposition, baseName(key)),
+  );
   headers.set('Accept-Ranges', 'bytes');
   headers.set('ETag', object.httpEtag);
   headers.set('Last-Modified', object.uploaded.toUTCString());
@@ -289,6 +295,13 @@ export function fileEntry(obj: R2Object, keyOverride?: string) {
 
 export const QUOTA_BYTES = 10_737_418_240; // 10 GiB
 export const WARN_BYTES = 9_126_805_504; // 8.5 GiB
+/** Hard upload fuse: refuse new uploads once usage would cross 8.5GiB. */
+export async function assertCapacity(db: D1Database, incomingBytes: number, replacingBytes = 0): Promise<void> {
+  const stats = await getStats(db);
+  if (stats.usedBytes - replacingBytes + Math.max(0, incomingBytes) > WARN_BYTES) {
+    throw new HttpError(413, '存储空间已达 8.5GB 安全上限，请先清理或扩容');
+  }
+}
 
 export async function getStats(db: D1Database) {
   const rows = await db
@@ -376,6 +389,15 @@ export async function recentFailures(db: D1Database, key: string): Promise<numbe
   return row?.n ?? 0;
 }
 
+/** All attempts (success + failure) in a window — public-endpoint rate cap. */
+export async function recentAttempts(db: D1Database, key: string, windowMs: number): Promise<number> {
+  const row = await db
+    .prepare('SELECT COUNT(*) AS n FROM login_attempts WHERE ip = ? AND ts > ?')
+    .bind(key, Date.now() - windowMs)
+    .first<{ n: number }>();
+  return row?.n ?? 0;
+}
+
 export async function recordAttempt(db: D1Database, key: string, success: boolean): Promise<void> {
   await db.batch([
     db
@@ -412,3 +434,6 @@ export async function readJsonBody(request: Request): Promise<Record<string, unk
   }
   throw new HttpError(400, '请求体不是合法 JSON');
 }
+
+/** Workers Cache API (caches.default is not in DOM lib types). */
+export const edgeCache = (): Cache => (caches as unknown as { default: Cache }).default;

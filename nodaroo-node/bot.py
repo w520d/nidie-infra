@@ -68,6 +68,32 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 # these (best-effort filter; the visual gate is the real check). The
 # movie/news words catch film posters and entertainment-news posts that
 # celebrity tags pull in (e.g. "今日上映《多喜一家人》梁冠华、蒋欣领衔").
+
+# ---- 未成年标题拦截（2026-12-10 四岁女童漏推修复）----
+_MINOR_WORDS = ["女童","男童","幼儿","幼童","儿童","宝宝","萌娃","萝莉","小女孩","小男孩",
+                "童装","亲子装","校服","JK","学生","少女","未成年","小学","初中","高中",
+                "teen","小学生","中学生","幼女","童模","儿童模特"]
+_CN_NUM = {"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9}
+def _cn_age(s):
+    if s == "十": return 10
+    if "十" in s:
+        a, _, b = s.partition("十")
+        return (_CN_NUM.get(a,1) if a else 1)*10 + (_CN_NUM.get(b,0) if b else 0)
+    return _CN_NUM.get(s)
+def _minor_title_blocked(title):
+    t = str(title or "")
+    low = t.lower()
+    if any(w.lower() in low for w in _MINOR_WORDS):
+        return True
+    for m in re.finditer(r"(\\d{1,2})\\s*岁", t):
+        if int(m.group(1)) < 18:
+            return True
+    for m in re.finditer(r"([一二两三四五六七八九十]{1,3})岁", t):
+        age = _cn_age(m.group(1))
+        if age is not None and age < 18:
+            return True
+    return False
+
 BLOCK_TEXT = [
     "动漫", "二次元", "插画", "cosplay", "漫展", "男", "男生", "男模", "男人",
     "情侣", "夫妻", "兄弟", "舞蹈", "校服", "JK", "学生", "少女",
@@ -90,6 +116,8 @@ BLOCK_TEXT = [
     # 老年词，视觉层另加 elderly CLIP 硬拒标签（见 CLIP_LABELS 末项）。
     "奶奶", "老人", "老年", "婆婆", "老太太", "大妈", "阿婆", "爷爷", "老头",
     "中老年", "退休", "银发",
+    # 2026-12-10 未成年标题补强（年龄正则在 _minor_title_blocked）
+    "女童", "男童", "幼儿", "幼童", "宝宝", "萌娃", "小女孩", "小男孩", "童装", "亲子装", "幼女", "童模",
 ]
 BLOCK_THREAD = [
     "teen", "young", "school", "loli", "shota", "trap", "femboy", "male",
@@ -124,6 +152,8 @@ CLIP_LABELS = [
     # 2026-12-09: elderly woman street photo passed label 0 (no age label
     # existed). Hard reject >= 0.15 — young women score near 0 here.
     "a photograph of an elderly old woman with grey hair and wrinkles",
+    # 2026-12-10: child label hard reject >= 0.15 (minor leak on XHS line)
+    "a photograph of a young child",
 ]
 CLIP_ACCEPT_PROB = 0.35  # raised 0.30 -> 0.35 on 2026-12-04 ~14:05 (user: bot is now the premium channel, only good-looking boutique images; XHS covers the broad stream)
 CLIP_MODEL = "openai/clip-vit-base-patch32"
@@ -332,7 +362,7 @@ def fetch_bytes(url, timeout=25, extra_headers=None):
 
 def blocked_text(text):
     low = (text or "").lower()
-    return any(w.lower() in low for w in BLOCK_TEXT)
+    return _minor_title_blocked(text) or any(w.lower() in low for w in BLOCK_TEXT)
 
 
 def fetch_duitang(keyword, start=0, limit=20):
@@ -1109,6 +1139,7 @@ def classify_image(data):
     ai_gen = float(probs[11].item())
     tutorial = float(probs[12].item())
     elderly = float(probs[13].item())
+    child = float(probs[14].item())
     if anime >= 0.20:
         return False, "anime %.2f" % anime, anime
     if illustration >= 0.20:
@@ -1127,6 +1158,8 @@ def classify_image(data):
         return False, "ai-generated %.2f" % ai_gen, ai_gen
     if elderly >= 0.15:
         return False, "elderly %.2f" % elderly, elderly
+    if child >= 0.15:
+        return False, "child %.2f" % child, child
     return (idx == 0 and prob >= CLIP_ACCEPT_PROB), CLIP_LABELS[idx], prob
 
 

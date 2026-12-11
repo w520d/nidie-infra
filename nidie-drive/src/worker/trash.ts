@@ -9,6 +9,7 @@
 // decrements fileCount; purging decrements usedBytes.
 
 import { generateShareId } from './crypto';
+import { deleteThumbs } from './thumbs';
 import type { Env } from './env';
 import {
   HttpError,
@@ -120,6 +121,9 @@ export async function moveToTrash(env: Env, key: string): Promise<TrashRow | nul
     .bind(row.id, row.original_key, row.trash_prefix, row.is_folder, row.size, row.file_count, row.deleted_at)
     .run();
   await revokeSharesFor(env, key, isFolder);
+  // Thumbnails do not follow files into the bin (restore falls back to
+  // icon/original until re-upload; documented lazy regeneration).
+  await deleteThumbs(bucket, env.DB, objects.map((o) => o.key));
   // Bytes stay counted (still in R2); live file count drops.
   await adjustStats(env.DB, 0, -fileCount);
   return row;

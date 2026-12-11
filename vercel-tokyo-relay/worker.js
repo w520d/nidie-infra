@@ -36,6 +36,13 @@ const REGIONS = {
 };
 const JIEDIAN_UPSTREAM = 'https://jiedian25-11-25.2821735914w.workers.dev/?ed=2560';
 const MIAMI_UPSTREAM = 'http://us5.nodaroo.fun:25908/vless';
+// Nodaroo shuts down 2026-12-30; drop Miami from subs after that (CST).
+const MIAMI_EXPIRY_MS = Date.UTC(2026, 11, 29, 16, 0, 0);
+const miamiAlive = () => Date.now() < MIAMI_EXPIRY_MS;
+
+function validCfip(s) {
+  return !!s && s.length <= 253 && /^[A-Za-z0-9._-]+$/.test(s) && !s.includes('..');
+}
 
 function vlessLink(uuid, host, wsPath, name) {
   return 'vless://' + uuid + '@' + host + ':443'
@@ -43,31 +50,120 @@ function vlessLink(uuid, host, wsPath, name) {
     + '&type=ws&host=' + host + '&path=' + encodeURIComponent(wsPath) + '#' + encodeURIComponent(name);
 }
 
-function clashYaml(nodes) {
+function clashYaml(nodes, opts) {
+  opts = opts || {};
+  const cfip = validCfip(opts.cfip) ? opts.cfip : null;
   const lines = ['port: 7890', 'socks-port: 7891', 'allow-lan: false', 'mode: rule', 'log-level: info', 'proxies:'];
   for (const n of nodes) {
-    lines.push('  - name: "' + n.name + '"');
-    lines.push('    type: vless');
-    lines.push('    server: ' + n.host);
-    lines.push('    port: 443');
-    lines.push('    uuid: ' + n.uuid);
-    lines.push('    tls: true');
-    lines.push('    servername: ' + n.host);
+    const sni = n.sni || n.host;
+    lines.push('  - name: ' + JSON.stringify(n.name));
+    lines.push('    type: ' + (n.type || 'vless'));
+    // cfip only rewrites server for our CF-fronted nodes; sni/Host stay.
+    lines.push('    server: ' + ((cfip && n.cfFronted) ? cfip : (n.server || n.host)));
+    lines.push('    port: ' + (n.port || 443));
+    if (n.type === 'trojan') {
+      lines.push('    password: ' + JSON.stringify(n.password || ''));
+      lines.push('    sni: ' + sni);
+    } else {
+      lines.push('    uuid: ' + n.uuid);
+      lines.push('    tls: true');
+      lines.push('    servername: ' + sni);
+    }
+    if (n.fingerprint) lines.push('    client-fingerprint: ' + n.fingerprint);
     lines.push('    network: ws');
     lines.push('    ws-opts:');
-    lines.push('      path: ' + n.wsPath);
+    lines.push('      path: ' + JSON.stringify(n.wsPath || '/'));
     lines.push('      headers:');
-    lines.push('        Host: ' + n.host);
+    lines.push('        Host: ' + (n.wsHost || sni));
   }
   lines.push('proxy-groups:');
-  lines.push('  - name: "PROXY"');
-  lines.push('    type: select');
-  lines.push('    proxies:');
-  for (const n of nodes) lines.push('      - "' + n.name + '"');
+  const names = nodes.map(n => n.name);
+  const pick = (...want) => want.filter(w => names.includes(w));
+  if (opts.groups) {
+    const auto = pick('Vercel-Tokyo', 'Vercel-Singapore', 'Jiedian');
+    const ai = pick('Vercel-USA', 'Vercel-Tokyo', 'Vercel-Singapore');
+    const fb = pick('Vercel-Tokyo', 'Vercel-Singapore', 'Jiedian', 'Vercel-USA', 'Vercel-Germany');
+    const temp = pick('Nodaroo-Miami');
+    const grp = (name, type, members, extra) => {
+      if (!members.length) return;
+      lines.push('  - name: ' + JSON.stringify(name));
+      lines.push('    type: ' + type);
+      (extra || []).forEach(e => lines.push('    ' + e));
+      lines.push('    proxies:');
+      members.forEach(m => lines.push('      - ' + JSON.stringify(m)));
+    };
+    grp('⚡ 自动优选', 'url-test', auto, ['url: http://www.gstatic.com/generate_204', 'interval: 300', 'tolerance: 50']);
+    grp('🤖 AI专属', 'select', ai);
+    grp('🛡️ 故障转移', 'fallback', fb, ['url: http://www.gstatic.com/generate_204', 'interval: 300']);
+    grp('🗑️ 临期备用', 'select', temp);
+    lines.push('  - name: "PROXY"');
+    lines.push('    type: select');
+    lines.push('    proxies:');
+    ['⚡ 自动优选', '🤖 AI专属', '🛡️ 故障转移', '🗑️ 临期备用'].forEach(g => {
+      if ((g === '🗑️ 临期备用') === !!temp.length || g !== '🗑️ 临期备用') lines.push('      - ' + JSON.stringify(g));
+    });
+    names.forEach(m => lines.push('      - ' + JSON.stringify(m)));
+  } else {
+    lines.push('  - name: "PROXY"');
+    lines.push('    type: select');
+    lines.push('    proxies:');
+    names.forEach(m => lines.push('      - ' + JSON.stringify(m)));
+  }
   lines.push('rules:');
   lines.push('  - MATCH,PROXY');
   lines.push('');
   return lines.join('\n');
+}
+
+// Parse one vless:// or trojan:// link (jiedian upstream format) to a node.
+function parseNodeLink(link) {
+  try {
+    const u = new URL(link.trim());
+    if (u.protocol !== 'vless:' && u.protocol !== 'trojan:') return null;
+    const q = u.searchParams;
+    const name = decodeURIComponent(u.hash.slice(1)) || u.hostname;
+    const node = {
+      name: 'Jiedian-' + name,
+      type: u.protocol.slice(0, -1),
+      server: u.hostname,
+      host: u.hostname,
+      port: parseInt(u.port || '443', 10),
+      sni: q.get('sni') || q.get('peer') || u.hostname,
+      wsHost: q.get('host') || q.get('sni') || u.hostname,
+      wsPath: q.get('path') || '/',
+      fingerprint: q.get('fp') || '',
+    };
+    if (node.type === 'vless') node.uuid = decodeURIComponent(u.username);
+    else node.password = decodeURIComponent(u.username);
+    return node;
+  } catch { return null; }
+}
+
+// Fetch jiedian's own subscription natively (no third-party converter),
+// 5s timeout, 30-min edge-cache snapshot fallback on upstream failure.
+async function fetchJiedianNodes(jiedianUuid) {
+  const cacheKey = new Request('https://cache.local/jiedian-sub-v1');
+  const cache = caches.default;
+  try {
+    const res = await fetch('https://jiedian.allone.de5.net/' + jiedianUuid, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) throw new Error('upstream ' + res.status);
+    const text = await res.text();
+    let decoded = text;
+    try { decoded = atob(text.replace(/\s/g, '')); } catch { /* already plain */ }
+    const nodes = decoded.split('\n').map(parseNodeLink).filter(Boolean);
+    if (!nodes.length) throw new Error('no nodes parsed');
+    const snap = new Response(JSON.stringify(nodes), {
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=1800' },
+    });
+    await cache.put(cacheKey, snap);
+    return nodes;
+  } catch {
+    const hit = await cache.match(cacheKey);
+    if (hit) { try { return await hit.json(); } catch { /* fall through */ } }
+    return [];
+  }
 }
 
 function relayWs(request, upstream) {
@@ -84,11 +180,12 @@ function relayWs(request, upstream) {
   return fetch(upstream, { headers }).catch(() => new Response('Bad Gateway', { status: 502 }));
 }
 
+const SUB_HEADERS = { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow' };
 function yamlResponse(text) {
-  return new Response(text, { headers: { 'Content-Type': 'text/yaml; charset=utf-8', 'Cache-Control': 'no-store' } });
+  return new Response(text, { headers: { 'Content-Type': 'text/yaml; charset=utf-8', ...SUB_HEADERS } });
 }
 function base64Response(text) {
-  return new Response(text, { headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } });
+  return new Response(text, { headers: { 'Content-Type': 'text/plain; charset=utf-8', ...SUB_HEADERS } });
 }
 function homePage() {
   return new Response('<!doctype html><meta charset=utf-8><title>OK</title><h1>Service is running</h1>', {
@@ -129,20 +226,39 @@ export default {
         return yamlResponse(env.UR_CLASH_YAML);
       }
 
-      // Combined subscription: all Vercel regions + jiedian + Miami.
-      if (path === '/api/sub' || path === '/api/sub.yaml') {
+      // Combined subscription. Legacy /api/sub (no token) stays compatible
+      // for now; /api/sub/<SUB_TOKEN> (or ?token=) is the hardened entry:
+      // 4 strategy groups + native jiedian aggregation + ?cfip= override.
+      // A wrong token gets a disguised 404.
+      const subToken = (env.SUB_TOKEN || '').trim();
+      const tokenInPath = path.startsWith('/api/sub/') ? path.slice('/api/sub/'.length).replace(/\.yaml$/, '') : null;
+      const tokenGiven = tokenInPath || url.searchParams.get('token');
+      const isCombined = path === '/api/sub' || path === '/api/sub.yaml' || tokenInPath !== null;
+      if (isCombined) {
+        if (tokenGiven !== null && tokenGiven !== undefined && tokenGiven !== '') {
+          if (!subToken || tokenGiven !== subToken) return new Response('Not Found', { status: 404 });
+        }
+        const authed = !!subToken && tokenGiven === subToken;
         if (!uuid) return new Response('UUID not configured', { status: 500 });
         const nodes = [];
         for (const [key, r] of Object.entries(REGIONS)) {
-          nodes.push({ name: r.name, host, wsPath: '/' + key + '/api/vless', uuid });
+          nodes.push({ name: r.name, host, wsPath: '/' + key + '/api/vless', uuid, cfFronted: true });
         }
-        if (jiedianUuid) nodes.push({ name: 'Jiedian', host, wsPath: '/jiedian/?ed=2560', uuid: jiedianUuid });
-        if (miamiUuid) nodes.push({ name: 'Nodaroo-Miami', host, wsPath: '/miami', uuid: miamiUuid });
+        if (jiedianUuid) nodes.push({ name: 'Jiedian', host, wsPath: '/jiedian/?ed=2560', uuid: jiedianUuid, cfFronted: true });
+        if (miamiUuid && miamiAlive()) nodes.push({ name: 'Nodaroo-Miami', host, wsPath: '/miami', uuid: miamiUuid, cfFronted: true });
+        if (authed && jiedianUuid && !wantBase64) {
+          const extra = await fetchJiedianNodes(jiedianUuid);
+          const seen = new Set(nodes.map(n => n.name));
+          for (const n of extra) if (!seen.has(n.name)) { nodes.push(n); seen.add(n.name); }
+        }
         if (wantBase64) {
-          const links = nodes.map(n => vlessLink(n.uuid, host, n.wsPath, n.name)).join('\n');
+          const links = nodes.filter(n => n.uuid).map(n => vlessLink(n.uuid, n.server || host, n.wsPath, n.name)).join('\n');
           return base64Response(btoa(links + '\n') + '\n');
         }
-        return yamlResponse(clashYaml(nodes));
+        return yamlResponse(clashYaml(nodes, {
+          groups: authed,
+          cfip: url.searchParams.get('cfip') || '',
+        }));
       }
 
       // Jiedian subscription (checked before the WS branch).
@@ -155,6 +271,7 @@ export default {
 
       // Miami subscription (checked before the WS branch).
       if (path === '/miami/api/sub' || path === '/miami/api/sub.yaml') {
+        if (!miamiAlive()) return new Response('Not Found', { status: 404 });
         if (!miamiUuid) return new Response('UUID not configured', { status: 500 });
         const node = { name: 'Nodaroo-Miami', host, wsPath: '/miami', uuid: miamiUuid };
         if (wantBase64) return base64Response(btoa(vlessLink(miamiUuid, host, node.wsPath, 'Nodaroo-Miami') + '\n') + '\n');
@@ -242,7 +359,8 @@ export default {
   // in logs). A plain GET returns 426/404 immediately and costs one
   // fetch per origin per tick.
   async scheduled(event, env, ctx) {
-    const urls = [...Object.values(REGIONS).map(r => r.upstream), MIAMI_UPSTREAM];
+    const urls = [...Object.values(REGIONS).map(r => r.upstream)];
+    if (miamiAlive()) urls.push(MIAMI_UPSTREAM);
     ctx.waitUntil(Promise.all(urls.map(u => fetch(u, { method: 'GET' }).catch(() => null))));
   },
 };

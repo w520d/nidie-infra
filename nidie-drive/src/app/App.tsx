@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -26,9 +26,11 @@ import {
   Trash2,
   Upload,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   ApiError,
+  adminZipUrl,
   cancelUpload,
   downloadUrl,
   getConfig,
@@ -39,28 +41,39 @@ import {
   logout,
   newUploadControl,
   recalibrateStats,
+  quickUploadFile,
+  quickUploadText,
   searchFiles,
+  takeSharedPayload,
+  thumbnailUrl,
   uploadFile,
   type AppConfig,
   type FileEntry,
+  type QuickResult,
   type Stats,
   type UploadControl,
 } from './api';
 import { EntryIcon, entryToFile, fileToEntry, folderToEntry, type Entry } from './components';
-import {
-  DeleteModal,
-  MoveModal,
-  NewFolderModal,
-  PreviewModal,
-  RenameModal,
-  SettingsModal,
-  ShareDrawer,
-  ShareModal,
-  TrashDrawer,
-} from './Modals';
-import Guest from './Guest';
+// Heavy non-first-screen modules are code-split (qrcode lives in Quick).
+const lazyNamed = <K extends string>(loader: () => Promise<Record<K, React.ComponentType<any>>>, name: K) =>
+  lazy(async () => ({ default: (await loader())[name] }));
+const DeleteModal = lazyNamed(() => import('./Modals'), 'DeleteModal');
+const MoveModal = lazyNamed(() => import('./Modals'), 'MoveModal');
+const NewFolderModal = lazyNamed(() => import('./Modals'), 'NewFolderModal');
+const PreviewModal = lazyNamed(() => import('./Modals'), 'PreviewModal');
+const RenameModal = lazyNamed(() => import('./Modals'), 'RenameModal');
+const SettingsModal = lazyNamed(() => import('./Modals'), 'SettingsModal');
+const ShareDrawer = lazyNamed(() => import('./Modals'), 'ShareDrawer');
+const ShareModal = lazyNamed(() => import('./Modals'), 'ShareModal');
+const TrashDrawer = lazyNamed(() => import('./Modals'), 'TrashDrawer');
+const Guest = lazy(() => import('./Guest'));
+const PickupPage = lazyNamed(() => import('./Guest'), 'PickupPage');
+const PickupBox = lazyNamed(() => import('./Quick'), 'PickupBox');
+const QuickResultModal = lazyNamed(() => import('./Quick'), 'QuickResultModal');
+const QuickUploadModal = lazyNamed(() => import('./Quick'), 'QuickUploadModal');
 import { useTheme } from './theme';
-import { formatBytes, formatDate } from './utils';
+import { fileKind, formatBytes, formatDate } from './utils';
+const DropPage = lazy(() => import('./Drop'));
 
 declare global {
   interface Window {
@@ -82,9 +95,30 @@ declare global {
 }
 
 export default function App() {
+  const pickupMatch = window.location.pathname.match(/^\/s\/code\/(\d{6})\/?$/);
+  if (pickupMatch) return <Suspense fallback={null}><PickupPage code={pickupMatch[1]} /></Suspense>;
   const guestMatch = window.location.pathname.match(/^\/s\/([^/]+)\/?$/);
-  if (guestMatch) return <Guest id={decodeURIComponent(guestMatch[1])} />;
+  if (guestMatch) return <Suspense fallback={null}><Guest id={decodeURIComponent(guestMatch[1])} /></Suspense>;
+  const dropMatch = window.location.pathname.match(/^\/drop\/([^/]+)\/?$/);
+  if (dropMatch) return <Suspense fallback={null}><DropPage slug={decodeURIComponent(dropMatch[1])} /></Suspense>;
   return <Admin />;
+}
+
+/** Grid thumbnail: prefers .thumbs/, falls back to original, then icon. */
+function GridThumb({ entry }: { entry: Entry }) {
+  const [stage, setStage] = useState<'thumb' | 'orig' | 'icon'>('thumb');
+  if (entry.isFolder || fileKind(entry.name, entry.contentType) !== 'image' || stage === 'icon') {
+    return <EntryIcon entry={entry} size={44} />;
+  }
+  return (
+    <img
+      className="grid-thumb"
+      src={stage === 'thumb' ? thumbnailUrl(entry.key) : `/api/preview?key=${encodeURIComponent(entry.key)}`}
+      alt=""
+      loading="lazy"
+      onError={() => setStage(stage === 'thumb' ? 'orig' : 'icon')}
+    />
+  );
 }
 
 /* ---------------- 登录 ---------------- */
@@ -200,6 +234,10 @@ function LoginPage({ config, onLoggedIn }: { config: AppConfig; onLoggedIn: (use
           登录
         </button>
       </form>
+      <div className="guest-card pickup-card">
+        <p className="muted small-text">有 6 位取件码？免登录直接取件</p>
+        <Suspense fallback={null}><PickupBox /></Suspense>
+      </div>
     </div>
   );
 }
@@ -264,6 +302,8 @@ function Admin() {
   const [sharesOpen, setSharesOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [quickResults, setQuickResults] = useState<QuickResult[] | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -322,27 +362,29 @@ function Admin() {
   // 初始：配置 + 登录态
   useEffect(() => {
     let alive = true;
-    getConfig()
-      .then((c) => alive && setConfig(c))
-      .catch(() => undefined);
-    getMe()
-      .then((me) => {
+    // Parallel bootstrap: one RTT wave instead of config->me->list->stats.
+    void Promise.allSettled([getConfig(), getMe(), listFiles(''), getStats()]).then(
+      ([cfg, me, list, stats]) => {
         if (!alive) return;
-        setUsername(me.username);
-        setAuth('in');
-      })
-      .catch(() => alive && setAuth('out'));
-    return () => {
-      alive = false;
-    };
+        if (cfg.status === 'fulfilled') setConfig(cfg.value);
+        if (me.status === 'fulfilled') {
+          setUsername(me.value.username);
+          setAuth('in');
+          if (list.status === 'fulfilled') {
+            setEntries([
+              ...(list.value.folders ?? []).map(folderToEntry),
+              ...(list.value.files ?? []).map(fileToEntry),
+            ]);
+            setPrefix(list.value.prefix ?? '');
+          } else void loadList('');
+          if (stats.status === 'fulfilled') setStats(stats.value);
+          else void loadStats();
+        } else setAuth('out');
+      },
+    );
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  useEffect(() => {
-    if (auth === 'in') {
-      void loadList('');
-      void loadStats();
-    }
-  }, [auth, loadList, loadStats]);
 
   // 搜索（防抖）
   useEffect(() => {
@@ -505,6 +547,62 @@ function Admin() {
       window.removeEventListener('drop', onDrop);
     };
   }, [auth, startUploads]);
+
+  /* ---- 快传：Ctrl+V 粘贴 + Android 系统分享 ---- */
+  const quickBusyRef = useRef(false);
+  const runQuick = useCallback(
+    async (files: File[], text: string) => {
+      if (quickBusyRef.current) return;
+      quickBusyRef.current = true;
+      try {
+        const results: QuickResult[] = [];
+        for (const file of files) {
+          notify(`正在快传 ${file.name}…`);
+          results.push(await quickUploadFile(file, { ttlHours: 48 }));
+        }
+        if (results.length === 0 && text.trim()) {
+          results.push(await quickUploadText(text, { ttlHours: 48 }));
+        }
+        if (results.length > 0) setQuickResults(results);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '快传失败');
+      } finally {
+        quickBusyRef.current = false;
+      }
+    },
+    [notify],
+  );
+
+  useEffect(() => {
+    if (auth !== 'in') return;
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        return; // typing in a field: normal paste
+      }
+      const files = Array.from(e.clipboardData?.files ?? []);
+      const text = e.clipboardData?.getData('text') ?? '';
+      if (files.length === 0 && !text.trim()) return;
+      e.preventDefault();
+      void runQuick(files, text);
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [auth, runQuick]);
+
+  useEffect(() => {
+    if (auth !== 'in') return;
+    if (!new URLSearchParams(window.location.search).has('from_share')) return;
+    window.history.replaceState(null, '', window.location.pathname);
+    void takeSharedPayload().then((payload) => {
+      if (payload && (payload.files.length > 0 || payload.text.trim())) {
+        void runQuick(payload.files, payload.text);
+      }
+    });
+  }, [auth, runQuick]);
 
   /* ---- 派生数据 ---- */
 
@@ -675,9 +773,16 @@ function Admin() {
             e.target.value = '';
           }}
         />
+        <button className="btn btn-ghost" onClick={() => setQuickOpen(true)} title="生成短链+二维码+取件码（也可 Ctrl+V 粘贴）">
+          <Zap size={16} /> 快传
+        </button>
+        <Suspense fallback={null}><PickupBox compact /></Suspense>
         <button className="btn btn-ghost" onClick={() => setModal({ kind: 'newFolder' })}>
           <FolderPlus size={16} /> 新建文件夹
         </button>
+        <a className="btn btn-ghost" href={adminZipUrl(prefix)} title="把当前文件夹流式打包为 ZIP 下载">
+          <Download size={16} /> 打包下载
+        </a>
 
         <div className="search-box">
           <Search size={16} className="muted" />
@@ -861,7 +966,7 @@ function Admin() {
                   onChange={() => toggleSelect(entry.key)}
                 />
                 <button className="grid-open" onClick={() => openEntry(entry)} title={entry.key}>
-                  <EntryIcon entry={entry} size={44} />
+                  <GridThumb entry={entry} />
                   <span className="grid-name">{entry.name}</span>
                   <span className="muted small-text">
                     {entry.isFolder ? '文件夹' : formatBytes(entry.size)}
@@ -965,6 +1070,7 @@ function Admin() {
         </div>
       )}
 
+      <Suspense fallback={null}>
       {modal?.kind === 'newFolder' && (
         <NewFolderModal prefix={prefix} onClose={() => setModal(null)} onDone={afterMutation} />
       )}
@@ -988,6 +1094,20 @@ function Admin() {
         <TrashDrawer onClose={() => setTrashOpen(false)} notify={notify} onChanged={refresh} />
       )}
       {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} notify={notify} />}
+      {quickOpen && (
+        <QuickUploadModal
+          onClose={() => setQuickOpen(false)}
+          notify={notify}
+          onDone={(results: QuickResult[]) => {
+            setQuickOpen(false);
+            setQuickResults(results);
+          }}
+        />
+      )}
+      {quickResults && (
+        <QuickResultModal results={quickResults} onClose={() => setQuickResults(null)} notify={notify} />
+      )}
+      </Suspense>
 
       {toast && <div className="toast">{toast}</div>}
     </div>

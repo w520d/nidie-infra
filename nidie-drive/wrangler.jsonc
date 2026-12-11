@@ -3,9 +3,15 @@
   // This file documents bindings for local dev (wrangler dev --local).
   "name": "nidie-drive",
   "main": "dist/worker.js",
-  "compatibility_date": "2024-11-01",
+  "compatibility_date": "2025-01-01",
+  "assets": {
+    "directory": "./dist-app",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/*"]
+  },
   "r2_buckets": [
-    { "binding": "DRIVE", "bucket_name": "nidie-drive" }
+    { "binding": "DRIVE", "bucket_name": "nidie-drive-apac" }
   ],
   "d1_databases": [
     {
@@ -16,9 +22,12 @@
     }
   ],
   "vars": {
-    "TURNSTILE_ENABLED": "false"
+    "TURNSTILE_ENABLED": "false",
+    "R2_BUCKET_NAME": "nidie-drive-apac"
   }
   // Secrets (wrangler secret put / API secret_text bindings):
   //   ADMIN_USERNAME, ADMIN_PASSWORD, JWT_SECRET
   //   Optional: TURNSTILE_SITE_KEY, TURNSTILE_SECRET
+  //   Optional direct upload (docs/direct-upload.md):
+  //     R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ACCOUNT_ID
 }

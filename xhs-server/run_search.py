@@ -13,7 +13,7 @@
 CLIP 加载失败时不过滤（fail-open，只打日志），不影响搜索本身。
 结构：media_datas/<作者>_<id>/<笔记标题>_<note_id>/图片，过滤以笔记文件夹为单位。
 """
-import json, os, sys
+import json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # 国内镜像下模型（服务器在大陆，huggingface.co 直连慢）
@@ -65,6 +65,32 @@ print("KEYWORD:", keyword)
 #  2) AI 图（AI 胜出）直接删；
 #  3) 动漫（anime 胜出）直接删；
 #  只有“美女”胜出才保留。风景/物品/文字图四个标签分都很低，美女不会胜出，会被拒。
+
+# ---- 未成年标题拦截（2026-12-10 四岁女童漏推修复）----
+_MINOR_WORDS = ["女童","男童","幼儿","幼童","儿童","宝宝","萌娃","萝莉","小女孩","小男孩",
+                "童装","亲子装","校服","JK","学生","少女","未成年","小学","初中","高中",
+                "teen","小学生","中学生","幼女","童模","儿童模特"]
+_CN_NUM = {"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9}
+def _cn_age(s):
+    if s == "十": return 10
+    if "十" in s:
+        a, _, b = s.partition("十")
+        return (_CN_NUM.get(a,1) if a else 1)*10 + (_CN_NUM.get(b,0) if b else 0)
+    return _CN_NUM.get(s)
+def _minor_title_blocked(title):
+    t = str(title or "")
+    low = t.lower()
+    if any(w.lower() in low for w in _MINOR_WORDS):
+        return True
+    for m in re.finditer(r"(\d{1,2})\s*岁", t):
+        if int(m.group(1)) < 18:
+            return True
+    for m in re.finditer(r"([一二两三四五六七八九十]{1,3})岁", t):
+        age = _cn_age(m.group(1))
+        if age is not None and age < 18:
+            return True
+    return False
+
 _CLIP_LABELS = [
     "a photograph of a beautiful woman",       # 0 须胜出才保留
     "a photograph of a man",                    # 1 胜出即拒
@@ -73,6 +99,7 @@ _CLIP_LABELS = [
     "a text-only image with no person in it",   # 4 胜出即拒
     "a tutorial or how-to image with text instructions",  # 5 硬拒 >= 0.30（教程/科普图）
     "a photograph of an elderly old woman with grey hair and wrinkles",  # 硬拒 >= 0.15（2026-12-09 老年图漏推）
+    "a photograph of a young child",  # 硬拒 >= 0.15（2026-12-10 未成年漏推）
 ]
 _CLIP = {"model": None, "proc": None, "tried": False}
 _IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -156,6 +183,9 @@ def _clip_filter(paths):
                 if probs[6] >= 0.15:
                     print(f"    CLIP 拒 {os.path.basename(p)}：老年 {probs[6]:.2f}", flush=True)
                     continue
+                if probs[7] >= 0.15:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：儿童 {probs[7]:.2f}", flush=True)
+                    continue
                 if probs[5] >= 0.30:
                     print(f"    CLIP 拒 {os.path.basename(p)}：教程图 {probs[5]:.2f}", flush=True)
                     continue
@@ -232,6 +262,11 @@ def _beauty_filter_new_notes(before):
     dropped_notes = 0
     for folder in touched:
         # 2026-12-05 用户：标题带“欧美”的笔记不要（外国女人），整条删掉
+        if _minor_title_blocked(os.path.basename(folder)) or _minor_title_blocked(os.path.basename(os.path.dirname(folder))):
+            shutil.rmtree(folder, ignore_errors=True)
+            dropped_notes += 1
+            print(f"FILTER 删笔记（未成年标题）: {os.path.basename(folder)[:40]}", flush=True)
+            continue
         if "欧美" in os.path.basename(folder):
             shutil.rmtree(folder, ignore_errors=True)
             dropped_notes += 1

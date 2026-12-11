@@ -92,6 +92,7 @@ _CLIP_LABELS = [
     "an ordinary casual outfit snapshot",       # 9
     "an AI-generated image of a woman",         # 10 硬拒 >= 0.20
     "a photograph of an elderly old woman with grey hair and wrinkles",  # 硬拒 >= 0.15（2026-12-09 老年图漏推）
+    "a photograph of a young child",  # 硬拒 >= 0.15（2026-12-10 未成年漏推）
 ]
 _CLIP = {"model": None, "proc": None, "tried": False}
 
@@ -136,6 +137,9 @@ def _clip_filter(paths):
                     continue
                 if probs[11] >= 0.15:
                     print(f"    CLIP 拒 {os.path.basename(p)}：老年 {probs[11]:.2f}", flush=True)
+                    continue
+                if probs[12] >= 0.15:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：儿童 {probs[12]:.2f}", flush=True)
                     continue
                 if probs[10] >= 0.20:
                     print(f"    CLIP 拒 {os.path.basename(p)}：AI {probs[10]:.2f}", flush=True)
@@ -327,6 +331,32 @@ def _mrh_download(url, path):
         f.write(r.content)
     return len(r.content)
 
+
+
+# ---- 未成年标题拦截（2026-12-10 四岁女童漏推修复）----
+_MINOR_WORDS = ["女童","男童","幼儿","幼童","儿童","宝宝","萌娃","萝莉","小女孩","小男孩",
+                "童装","亲子装","校服","JK","学生","少女","未成年","小学","初中","高中",
+                "teen","小学生","中学生","幼女","童模","儿童模特"]
+_CN_NUM = {"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9}
+def _cn_age(s):
+    if s == "十": return 10
+    if "十" in s:
+        a, _, b = s.partition("十")
+        return (_CN_NUM.get(a,1) if a else 1)*10 + (_CN_NUM.get(b,0) if b else 0)
+    return _CN_NUM.get(s)
+def _minor_title_blocked(title):
+    t = str(title or "")
+    low = t.lower()
+    if any(w.lower() in low for w in _MINOR_WORDS):
+        return True
+    for m in re.finditer(r"(\d{1,2})\s*岁", t):
+        if int(m.group(1)) < 18:
+            return True
+    for m in re.finditer(r"([一二两三四五六七八九十]{1,3})岁", t):
+        age = _cn_age(m.group(1))
+        if age is not None and age < 18:
+            return True
+    return False
 
 def _blocked_title(title):
     bad = ["动漫", "二次元", "插画", "cosplay", "漫展", "男", "男生", "男模", "男人",

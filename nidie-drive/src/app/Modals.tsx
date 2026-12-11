@@ -8,6 +8,7 @@ import {
   Eye,
   Folder,
   Home,
+  Inbox,
   Link2,
   Loader2,
   Lock,
@@ -18,15 +19,23 @@ import {
 } from 'lucide-react';
 import {
   createFolder,
+  createInbox,
   createShare,
+  createToken,
+  deleteToken,
   deleteEntries,
+  deleteInbox,
   deleteShare,
   deleteTrash,
   downloadUrl,
+  disableInbox,
   emptyTrash,
+  enableInbox,
   getWebDavInfo,
   listFiles,
+  listInboxes,
   listShares,
+  listTokens,
   listTrash,
   moveEntry,
   previewUrl,
@@ -34,7 +43,9 @@ import {
   resetWebDavPassword,
   restoreTrash,
   type FileEntry,
+  type Inbox as InboxType,
   type FolderEntry,
+  type ApiToken,
   type Share,
   type TrashItem,
   type WebDavInfo,
@@ -693,6 +704,304 @@ export function TrashDrawer({
   );
 }
 
+
+const PAT_SCOPES: { value: string; label: string }[] = [
+  { value: 'quick:write', label: '快传上传' },
+  { value: 'nas:sync', label: 'NAS 同步' },
+  { value: 'admin:read', label: '只读管理' },
+];
+
+function PatSection({ notify }: { notify: Done }) {
+  const [tokens, setTokens] = useState<ApiToken[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [name, setName] = useState('');
+  const [scopes, setScopes] = useState<string[]>(['quick:write']);
+  const [created, setCreated] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const { busy, run } = useBusy();
+
+  const load = useCallback(() => {
+    listTokens()
+      .then((d) => setTokens(d.tokens ?? []))
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : '加载令牌失败'));
+  }, []);
+  useEffect(load, [load]);
+
+  return (
+    <>
+      <h3 className="settings-heading">
+        <Lock size={15} /> 访问令牌（PAT）
+      </h3>
+      <p className="muted small-text">
+        给 iOS 快捷指令、Windows 右键快传、NAS 脚本用的独立令牌。明文只在创建时显示一次，
+        服务器只存哈希；泄露时吊销即可，不影响网页登录。
+      </p>
+      {error && <p className="form-error">{error}</p>}
+      {created && (
+        <label className="field">
+          <span>新令牌（只显示这一次，立即保存）</span>
+          <span className="copy-row">
+            <input readOnly value={created} onFocus={(e) => e.target.select()} />
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() =>
+                void copyText(created).then((ok) => {
+                  setCopied(ok);
+                  window.setTimeout(() => setCopied(false), 2000);
+                })
+              }
+            >
+              {copied ? <Check size={14} /> : <Copy size={14} />} 复制
+            </button>
+          </span>
+        </label>
+      )}
+      {tokens === null && !error && (
+        <div className="guest-center small"><Loader2 className="spin" size={20} /></div>
+      )}
+      {tokens?.map((t) => (
+        <div className="share-item" key={t.id}>
+          <div className="share-item-head">
+            <span className="share-item-name">{t.name}</span>
+            <span className="muted small-text">{t.scopes.join(', ')}</span>
+          </div>
+          <p className="muted small-text">
+            创建 {formatDate(t.createdAt)}
+            {t.lastUsedAt ? ` · 最近使用 ${formatDate(t.lastUsedAt)}` : ' · 从未使用'}
+            {t.expiresAt ? ` · ${remainingText(t.expiresAt)}` : ' · 永不过期'}
+          </p>
+          <div className="share-item-actions">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm danger-text"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  await deleteToken(t.id);
+                  notify('令牌已吊销');
+                  load();
+                })
+              }
+            >
+              <Ban size={14} /> 吊销
+            </button>
+          </div>
+        </div>
+      ))}
+      <label className="field">
+        <span>新令牌名称（如 iPhone 快捷指令）</span>
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="令牌名称" />
+      </label>
+      <div className="quick-options">
+        {PAT_SCOPES.map((scope) => (
+          <label className="quick-burn" key={scope.value}>
+            <input
+              type="checkbox"
+              checked={scopes.includes(scope.value)}
+              onChange={(e) =>
+                setScopes((prev) =>
+                  e.target.checked ? [...prev, scope.value] : prev.filter((v) => v !== scope.value),
+                )
+              }
+            />
+            {scope.label}（{scope.value}）
+          </label>
+        ))}
+      </div>
+      <div className="modal-actions">
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={busy || !name.trim() || scopes.length === 0}
+          onClick={() =>
+            void run(async () => {
+              const r = await createToken({ name: name.trim(), scopes });
+              setCreated(r.token);
+              setName('');
+              notify('令牌已创建，请立即保存');
+              load();
+            })
+          }
+        >
+          {busy && <Loader2 className="spin" size={15} />} 创建令牌
+        </button>
+      </div>
+    </>
+  );
+}
+
+function InboxSection({ notify }: { notify: Done }) {
+  const [inboxes, setInboxes] = useState<InboxType[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [title, setTitle] = useState('');
+  const [password, setPassword] = useState('');
+  const [days, setDays] = useState(7);
+  const [maxTotalMb, setMaxTotalMb] = useState('');
+  const [webhook, setWebhook] = useState('');
+  const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
+  const { busy, run } = useBusy();
+
+  const load = useCallback(() => {
+    listInboxes()
+      .then((d) => setInboxes(d.inboxes ?? []))
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : '加载收集箱失败'));
+  }, []);
+  useEffect(load, [load]);
+
+  return (
+    <>
+      <h3 className="settings-heading">
+        <Inbox size={15} /> 文件收集箱（Drop）
+      </h3>
+      <p className="muted small-text">
+        生成只写链接发给别人，对方免登录上传、看不到任何已上传文件；
+        文件落到 inbox/ 前缀，NAS 每 10 分钟自动抽干（见 scripts/nas/）。
+      </p>
+      {error && <p className="form-error">{error}</p>}
+      {inboxes === null && !error && (
+        <div className="guest-center small"><Loader2 className="spin" size={20} /></div>
+      )}
+      {inboxes?.map((box) => {
+        const url = `${window.location.origin}${box.path}`;
+        return (
+          <div className="share-item" key={box.slug}>
+            <div className="share-item-head">
+              <span className="share-item-name">{box.title}</span>
+              <span className="muted small-text">
+                {box.isActive ? remainingText(box.expiresAt) : '已停用'}
+              </span>
+            </div>
+            <p className="muted small-text">
+              已收 {box.uploadedCount} 个文件 · {formatBytes(box.uploadedBytes)}
+              {box.maxTotalSize ? ` / ${formatBytes(box.maxTotalSize)}` : ''}
+              {box.hasPassword ? ' · 密码保护' : ''}
+              {box.hasWebhook ? ' · Webhook 通知' : ''}
+            </p>
+            <div className="share-item-actions">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() =>
+                  void copyText(url).then((ok) => {
+                    if (ok) {
+                      setCopiedSlug(box.slug);
+                      window.setTimeout(() => setCopiedSlug(null), 2000);
+                    }
+                  })
+                }
+              >
+                {copiedSlug === box.slug ? <Check size={14} /> : <Copy size={14} />} 复制链接
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={busy}
+                onClick={() =>
+                  void run(async () => {
+                    if (box.isActive) await disableInbox(box.slug);
+                    else await enableInbox(box.slug);
+                    notify(box.isActive ? '收集箱已停用' : '收集箱已启用');
+                    load();
+                  })
+                }
+              >
+                {box.isActive ? '停用' : '启用'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm danger-text"
+                disabled={busy}
+                onClick={() =>
+                  void run(async () => {
+                    await deleteInbox(box.slug);
+                    notify('收集箱已删除（已上传文件保留在 inbox/）');
+                    load();
+                  })
+                }
+              >
+                <Trash2 size={14} /> 删除
+              </button>
+            </div>
+          </div>
+        );
+      })}
+      <label className="field">
+        <span>新收集箱标题（如 收作业 / 客户传图）</span>
+        <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="收集箱标题" />
+      </label>
+      <div className="quick-options">
+        <label className="field">
+          <span>访问密码（可选）</span>
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="留空免密"
+            autoComplete="off"
+          />
+        </label>
+        <label className="field">
+          <span>有效期（天）</span>
+          <input
+            type="number"
+            min={1}
+            max={365}
+            value={days}
+            onChange={(e) => setDays(Number(e.target.value) || 7)}
+          />
+        </label>
+        <label className="field">
+          <span>总量上限 MB（可选）</span>
+          <input
+            type="number"
+            min={1}
+            value={maxTotalMb}
+            onChange={(e) => setMaxTotalMb(e.target.value)}
+            placeholder="留空不限"
+          />
+        </label>
+      </div>
+      <label className="field">
+        <span>上传完成 Webhook（可选，仅 https）</span>
+        <input
+          value={webhook}
+          onChange={(e) => setWebhook(e.target.value)}
+          placeholder="https://…（Telegram/Bark/Gotify 等）"
+        />
+      </label>
+      <div className="modal-actions">
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={busy || !title.trim()}
+          onClick={() =>
+            void run(async () => {
+              const created = await createInbox({
+                title: title.trim(),
+                ...(password ? { password } : {}),
+                expiresInDays: days,
+                ...(maxTotalMb
+                  ? { maxTotalSize: Math.round(Number(maxTotalMb) * 1024 * 1024) }
+                  : {}),
+                ...(webhook.trim() ? { notifyWebhook: webhook.trim() } : {}),
+              });
+              setTitle('');
+              setPassword('');
+              setWebhook('');
+              setMaxTotalMb('');
+              notify(`收集箱已创建：${window.location.origin}${created.path}`);
+              load();
+            })
+          }
+        >
+          {busy && <Loader2 className="spin" size={15} />} 创建收集箱
+        </button>
+      </div>
+    </>
+  );
+}
+
 export function SettingsModal({ onClose, notify }: { onClose: () => void; notify: Done }) {
   const [info, setInfo] = useState<WebDavInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -801,6 +1110,8 @@ export function SettingsModal({ onClose, notify }: { onClose: () => void; notify
           </div>
         </>
       )}
+      <PatSection notify={notify} />
+      <InboxSection notify={notify} />
     </Modal>
   );
 }

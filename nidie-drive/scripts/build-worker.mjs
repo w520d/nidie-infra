@@ -8,7 +8,6 @@ await build({
   platform: 'neutral',
   target: 'es2022',
   conditions: ['workerd', 'worker', 'browser'],
-  loader: { '.html': 'text' },
   outfile: 'dist/worker.js',
   minify: true,
   logLevel: 'info',

@@ -56,24 +56,51 @@ API = "https://m.weibo.cn/api/container/getIndex"
 
 # 明星名（已验证）与用户词库新词交错轮换，共 30 词
 ROTATION = [
-            "杨紫", "黑色穿搭", "韩系穿搭",
-            "刘亦菲", "连衣裙穿搭", "旗袍",
-            "杨幂", "街拍", "韩国女星",
-            "性感辣妹", "赵丽颖", "复古穿搭",
-            "法式穿搭", "迪丽热巴", "美女穿搭",
-            "港风", "明星街拍", "金智秀",
-            "御姐", "气质美女", "女星写真",
-            "轻熟女", "辣妹", "瑜伽裤穿搭",
-            "氛围感美女", "纯欲风", "裴珠泫",
-            "健身穿搭", "古风", "瑜伽穿搭",
-            "美女", "白色穿搭", "日系穿搭",
-            "林允儿"]
+            # 2026-12-10 按日志产量重排：明星名/旗袍/街拍等高产词前置，黑色/健身/日系等低产沉底
+            "杨紫", "杨幂", "旗袍", "街拍",
+            "刘亦菲", "明星街拍", "赵丽颖", "女星写真",
+            "迪丽热巴", "性感辣妹", "连衣裙穿搭", "韩国女星",
+            "金智秀", "御姐", "气质美女", "裴珠泫",
+            "港风", "韩系穿搭", "美女穿搭", "林允儿",
+            "氛围感美女", "轻熟女", "辣妹", "纯欲风",
+            "复古穿搭", "法式穿搭", "瑜伽裤穿搭", "古风",
+            "白色穿搭", "美女", "瑜伽穿搭", "黑色穿搭",
+            "健身穿搭", "日系穿搭"]
 
 MIN_DIM = 500
 MIN_SHARPNESS = 250.0
 
 # 平台生成的无关帖子（不含真人照片，下载了也会被 CLIP 拒掉）：直接跳过不下载
-BLOCK_TEXT = ["那年今天", "周年庆", "微博周年", "扫码验证", "扫码关注", "抽奖", "转发抽奖", "关注抽奖", "欧美", "日本女星", "日星", "泰国女星", "泰星"]
+
+# ---- 未成年标题拦截（2026-12-10 四岁女童漏推修复）----
+_MINOR_WORDS = ["女童","男童","幼儿","幼童","儿童","宝宝","萌娃","萝莉","小女孩","小男孩",
+                "童装","亲子装","校服","JK","学生","少女","未成年","小学","初中","高中",
+                "teen","小学生","中学生","幼女","童模","儿童模特"]
+_CN_NUM = {"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9}
+def _cn_age(s):
+    if s == "十": return 10
+    if "十" in s:
+        a, _, b = s.partition("十")
+        return (_CN_NUM.get(a,1) if a else 1)*10 + (_CN_NUM.get(b,0) if b else 0)
+    return _CN_NUM.get(s)
+def _minor_title_blocked(title):
+    t = str(title or "")
+    low = t.lower()
+    if any(w.lower() in low for w in _MINOR_WORDS):
+        return True
+    for m in re.finditer(r"(\d{1,2})\s*岁", t):
+        if int(m.group(1)) < 18:
+            return True
+    for m in re.finditer(r"([一二两三四五六七八九十]{1,3})岁", t):
+        age = _cn_age(m.group(1))
+        if age is not None and age < 18:
+            return True
+    return False
+
+BLOCK_TEXT = ["那年今天", "周年庆", "微博周年", "扫码验证", "扫码关注", "抽奖", "转发抽奖", "关注抽奖", "欧美", "日本女星", "日星", "泰国女星", "泰星",
+              # 质量拦截补全（2026-12-10）：老年/AI/动漫/素材/教程/男性/母婴标题直接跳过不下载
+              "奶奶", "老人", "老年", "婆婆", "大妈", "银发", "AI生成", "AI绘画", "ai绘画", "动漫", "插画",
+              "壁纸", "头像", "表情包", "素材", "教程", "男生穿搭", "男士", "帅哥", "孕妇", "母婴", "带货", "广告"]
 
 
 def _sharpness(path):
@@ -102,6 +129,7 @@ _CLIP_LABELS = [
     "a text-only image with no person in it",   # 5 硬拒 >= 0.30（纯文字图，无真人）
     "a tutorial or how-to image with text instructions",  # 6 硬拒 >= 0.30（教程/科普图）
     "a photograph of an elderly old woman with grey hair and wrinkles",  # 硬拒 >= 0.15（2026-12-09 老年图漏推）
+    "a photograph of a young child",  # 硬拒 >= 0.15（2026-12-10 未成年漏推）
 ]
 _CLIP = {"model": None, "proc": None, "tried": False}
 
@@ -157,6 +185,9 @@ def _clip_filter(paths):
                 if probs[7] >= 0.15:
                     print(f"    CLIP 拒 {os.path.basename(p)}：老年 {probs[7]:.2f}", flush=True)
                     continue
+                if probs[8] >= 0.15:
+                    print(f"    CLIP 拒 {os.path.basename(p)}：儿童 {probs[8]:.2f}", flush=True)
+                    continue
                 if probs[6] >= 0.30:
                     print(f"    CLIP 拒 {os.path.basename(p)}：教程图 {probs[6]:.2f}", flush=True)
                     continue
@@ -165,7 +196,8 @@ def _clip_filter(paths):
                     continue
                 kept.append(p)
             except Exception:
-                kept.append(p)
+                print(f"    CLIP 拒 {os.path.basename(p)}：图片异常无法判定", flush=True)
+                continue
         return kept
     except Exception as e:
         print(f"  CLIP 出错，跳过本批过滤（{type(e).__name__}）", flush=True)
@@ -299,23 +331,48 @@ def main():
     # 跟账号模式：python run_search.py accounts [条数]
     if len(sys.argv) > 1 and sys.argv[1] == "accounts":
         count = int(sys.argv[2]) if len(sys.argv) > 2 else 10
-        acc, _ = _next_account()
-        if not acc:
-            print("SEARCH_FAIL: no accounts in accounts.json", flush=True)
-            return
-        uid = str(acc["uid"])
-        print(f"ACCOUNT: {acc.get('name', '')} ({uid}) COUNT: {count}", flush=True)
-        posts, status = _user_timeline(uid, page=1)
-        if posts is None:
-            print(f"SEARCH_FAIL: {status}", flush=True)
-            print("失效" if status == "LOGIN_EXPIRED" else "SEARCH_FAIL", flush=True)
-            return
-        print(f"  主页第 1 页：{len(posts)} 条", flush=True)
-        with_pics = [p for p in posts if isinstance(p, dict) and p.get("pics")]
-        _download_posts(with_pics[:count], count)
+        # 2026-12-10 提产：每轮抓 2 个账号（原 1 个）。API 请求 2 次/轮、8 次/天，
+        # 账号间随机间隔 3-6 秒，远低于风控线（>10 次/分钟临时封 IP）。
+        for slot in range(2):
+            acc, _ = _next_account()
+            if not acc:
+                print("SEARCH_FAIL: no accounts in accounts.json", flush=True)
+                return
+            uid = str(acc["uid"])
+            print(f"ACCOUNT: {acc.get('name', '')} ({uid}) COUNT: {count}", flush=True)
+            posts, status = _user_timeline(uid, page=1)
+            if posts is None:
+                print(f"SEARCH_FAIL: {status}", flush=True)
+                print("失效" if status == "LOGIN_EXPIRED" else "SEARCH_FAIL", flush=True)
+                return
+            print(f"  主页第 1 页：{len(posts)} 条", flush=True)
+            with_pics = [p for p in posts if isinstance(p, dict) and p.get("pics")]
+            saved = _download_posts(with_pics[:count], count)
+            # 低产账号（主页第一页多为已看过）翻第 2 页补量：仅低产时 +1 次 API
+            if saved < 2:
+                time.sleep(random.uniform(3, 6))
+                posts2, status2 = _user_timeline(uid, page=2)
+                if posts2:
+                    print(f"  主页第 2 页：{len(posts2)} 条（第1页仅保留 {saved} 条，补抓）", flush=True)
+                    wp2 = [p for p in posts2 if isinstance(p, dict) and p.get("pics")]
+                    _download_posts(wp2[:count], count)
+                elif status2 == "LOGIN_EXPIRED":
+                    print("失效", flush=True)
+                    return
+            if slot == 0:
+                time.sleep(random.uniform(3, 6))
         return
     count = int(sys.argv[1]) if len(sys.argv) > 1 else _default_count()
-    keyword = sys.argv[2] if len(sys.argv) > 2 else _next_keyword()
+    # 2026-12-10 提产：每轮搜 2 个轮换词（原 1 个），词间随机间隔 3-6 秒；
+    # 搜索 API 2 次/轮、8 次/天，远低于风控线。显式传词时只搜该词。
+    keywords = [sys.argv[2]] if len(sys.argv) > 2 else [_next_keyword(), _next_keyword()]
+    for _ki, keyword in enumerate(keywords):
+        if _ki:
+            time.sleep(random.uniform(3, 6))
+        _keyword_round(keyword, count)
+
+
+def _keyword_round(keyword, count):
     print(f"KEYWORD: {keyword} COUNT: {count}", flush=True)
 
     seen_urls = _load_seen_urls()
@@ -330,6 +387,8 @@ def main():
             return
         got_posts.extend(posts)
         print(f"  page {page}: {len(posts)} 条", flush=True)
+        if not posts:
+            break  # 空页止损（微博搜索第2页起恒为0，白翻页只增加风控风险）
         if len(got_posts) >= count:
             break
         page += 1
@@ -337,8 +396,11 @@ def main():
 
     # 只要带图的帖子，按顺序取 count 条
     with_pics = [p for p in got_posts if isinstance(p, dict) and p.get("pics")]
-    chosen = with_pics[:count]
-    print(f"带图帖子 {len(with_pics)} 条，取 {len(chosen)} 条", flush=True)
+    # 多图帖优先（相册更丰满）；候选放宽到 count*2，保留满 count 条即停，
+    # 处理的是已抓回的帖子，不增加搜索 API 请求
+    with_pics.sort(key=lambda p: len(p.get("pics") or []), reverse=True)
+    chosen = with_pics[:count * 2]
+    print(f"带图帖子 {len(with_pics)} 条，候选 {len(chosen)} 条，目标保留 {count} 条", flush=True)
     _download_posts(chosen, count)
 
 
@@ -391,8 +453,15 @@ def _download_posts(chosen, count):
             # 跳过平台生成的无关帖子（那年今天/抽奖/扫码等，无真人照片）
             raw_text = p.get("text") if isinstance(p.get("text"), str) else ""
             clean_text = re.sub(r"<[^>]+>", "", raw_text)
-            if any(b in clean_text for b in BLOCK_TEXT):
+            if _minor_title_blocked(clean_text) or any(b in clean_text for b in BLOCK_TEXT):
                 print(f"  跳过平台帖 {clean_text[:20]}", flush=True)
+                continue
+            # 预跳过：整帖图片 URL 都看过则直接跳过（不下载、不 sleep），把时间留给新帖
+            _pics0 = p.get("pics") or []
+            if isinstance(_pics0, (str, dict)):
+                _pics0 = [_pics0]
+            _urls0 = [_pic_url(x) for x in _pics0] if isinstance(_pics0, (list, tuple)) else []
+            if _urls0 and all((not u) or u in seen_urls for u in _urls0):
                 continue
             author = str(_as_dict(p.get("user")).get("screen_name") or "weibo").strip() or "weibo"
             mid = str(p.get("mid") or p.get("id") or "")
@@ -459,6 +528,8 @@ def _download_posts(chosen, count):
                     os.rmdir(folder)
                 except Exception:
                     pass
+            if saved_notes >= count:
+                break
             time.sleep(random.uniform(2, 4))
         except Exception as e:
             # 单条帖子解析/下载异常只跳过该条，绝不整轮崩（2026-12-08 pic=str 教训）
@@ -467,6 +538,7 @@ def _download_posts(chosen, count):
 
     _save_seen_urls(seen_urls)
     print(f"SEARCH_OK: {saved_notes} 条笔记，{saved_imgs} 张图", flush=True)
+    return saved_notes
 
 
 if __name__ == "__main__":

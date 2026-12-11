@@ -39,6 +39,56 @@ const DAV_PREFIX = '/dav';
 const ALLOW = 'OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, MOVE';
 const MULTIPART_PART_SIZE = 16 * 1024 * 1024;
 
+// CORS for browser-based WebDAV clients (Obsidian Remotely Save etc.).
+// Desktop Obsidian sends Origin app://obsidian.md, mobile (Capacitor)
+// capacitor://localhost, local dev http://localhost[:port]. Auth is an
+// explicit Basic Authorization header (no cookies), so reflecting these
+// exact allow-listed origins is safe; everything else gets no CORS grant.
+const CORS_EXACT_ORIGINS = new Set([
+  'app://obsidian.md',
+  'capacitor://localhost',
+  'http://localhost',
+]);
+const CORS_LOCALHOST_RE = /^http:\/\/localhost:\d{1,5}$/;
+const CORS_ALLOW_HEADERS =
+  'Authorization, Content-Type, Depth, Destination, Overwrite, Range, ' +
+  'If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since';
+const CORS_EXPOSE_HEADERS =
+  'ETag, DAV, Allow, Content-Length, Content-Range, Accept-Ranges, Last-Modified';
+
+function corsOrigin(request: Request): string | null {
+  const origin = request.headers.get('origin');
+  if (!origin) return null;
+  return CORS_EXACT_ORIGINS.has(origin) || CORS_LOCALHOST_RE.test(origin)
+    ? origin
+    : null;
+}
+
+function corsHeaders(origin: string): Record<string, string> {
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Credentials': 'true',
+    'Access-Control-Allow-Methods': ALLOW,
+    'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
+    'Access-Control-Expose-Headers': CORS_EXPOSE_HEADERS,
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin',
+  };
+}
+
+function withCors(response: Response, origin: string | null): Response {
+  if (!origin) return response;
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(corsHeaders(origin))) {
+    headers.set(name, value);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 function davResponse(status: number, body: string | null, headers: Record<string, string> = {}): Response {
   return new Response(body, {
     status,
@@ -211,7 +261,7 @@ async function handlePropfind(env: Env, request: Request, key: string): Promise<
       const prefix = key === '' ? '' : `${key}/`;
       const { folders, files } = await listDirectory(env.DRIVE, prefix);
       for (const folderPrefix of folders) {
-        if (folderPrefix === '.trash/') continue; // recycle bin stays hidden
+        if (folderPrefix === '.trash/' || folderPrefix === '.thumbs/') continue; // internal prefixes stay hidden
         entries.push(propfindEntry(folderPrefix.slice(0, -1), true));
       }
       for (const file of files) {
@@ -391,6 +441,20 @@ async function handleMkcol(env: Env, key: string): Promise<Response> {
 // ---------------------------------------------------------------------------
 
 export async function handleWebDav(env: Env, request: Request): Promise<Response> {
+  const origin = corsOrigin(request);
+  // CORS preflight carries no credentials by design; answer it before auth
+  // or browser clients (Obsidian) can never reach the real request.
+  if (
+    request.method === 'OPTIONS' &&
+    origin &&
+    request.headers.get('access-control-request-method')
+  ) {
+    return withCors(davResponse(204, null), origin);
+  }
+  return withCors(await handleWebDavAuthed(env, request), origin);
+}
+
+async function handleWebDavAuthed(env: Env, request: Request): Promise<Response> {
   const authFailure = await authenticate(env, request);
   if (authFailure) return authFailure;
 

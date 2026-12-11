@@ -15,7 +15,10 @@ import {
 } from 'lucide-react';
 import {
   guestDownloadUrl,
+  pickupLookup,
   guestFileUrl,
+  guestThumbUrl,
+  guestZipUrl,
   guestInfo,
   guestList,
   guestVerify,
@@ -23,7 +26,22 @@ import {
   type FolderEntry,
   type GuestInfo,
 } from './api';
-import { fileKind, formatBytes, kindLabel, remainingText } from './utils';
+import { copyText, fileKind, formatBytes, kindLabel, remainingText } from './utils';
+
+/** Thumbnail with graceful fallback to the file icon (404 = no thumb). */
+function GuestThumb({ id, path, name }: { id: string; path: string; name: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed || fileKind(name) !== 'image') return <FileIcon size={20} className="muted" />;
+  return (
+    <img
+      className="guest-thumb"
+      src={guestThumbUrl(id, path)}
+      alt=""
+      loading="lazy"
+      onError={() => setFailed(true)}
+    />
+  );
+}
 import { useTheme } from './theme';
 
 export default function Guest({ id }: { id: string }) {
@@ -35,6 +53,8 @@ export default function Guest({ id }: { id: string }) {
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [verifying, setVerifying] = useState(false);
 
+  const [textContent, setTextContent] = useState<string | null>(null);
+  const [textError, setTextError] = useState<string | null>(null);
   const [prefix, setPrefix] = useState('');
   const [folders, setFolders] = useState<FolderEntry[]>([]);
   const [files, setFiles] = useState<FileEntry[]>([]);
@@ -79,6 +99,22 @@ export default function Guest({ id }: { id: string }) {
   useEffect(() => {
     if (canBrowse) void loadList('');
   }, [canBrowse, loadList]);
+
+  const isText = info?.kind === 'text';
+  useEffect(() => {
+    if (!info?.valid || !isText || needPassword || textContent !== null) return;
+    let alive = true;
+    fetch(`/s/${encodeURIComponent(id)}/text?preview=1`, { credentials: 'same-origin' })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`文本加载失败（${res.status}）`);
+        return res.text();
+      })
+      .then((t) => alive && setTextContent(t))
+      .catch((e: unknown) => alive && setTextError(e instanceof Error ? e.message : '文本加载失败'));
+    return () => {
+      alive = false;
+    };
+  }, [id, info?.valid, isText, needPassword, textContent]);
 
   async function onVerify(ev: React.FormEvent) {
     ev.preventDefault();
@@ -142,8 +178,8 @@ export default function Guest({ id }: { id: string }) {
               <div className="guest-file-meta">
                 <h1 title={info.name}>{info.name}</h1>
                 <p className="muted">
-                  {info.isFolder ? '文件夹' : kindLabel(fileKind(info.name))}
-                  {!info.isFolder && info.size != null && <> · {formatBytes(info.size)}</>}
+                  {info.isFolder ? '文件夹' : isText ? '文本快传' : kindLabel(fileKind(info.name))}
+                  {!info.isFolder && !isText && info.size != null && <> · {formatBytes(info.size)}</>}
                 </p>
               </div>
             </div>
@@ -176,12 +212,42 @@ export default function Guest({ id }: { id: string }) {
                   验证并打开
                 </button>
               </form>
+            ) : isText ? (
+              <div className="guest-text">
+                {textError && <p className="form-error">{textError}</p>}
+                {textContent === null && !textError && (
+                  <div className="guest-center small"><Loader2 className="spin" size={22} /></div>
+                )}
+                {textContent !== null && (
+                  <>
+                    <pre className="preview-pre guest-text-pre">{textContent}</pre>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-block"
+                      onClick={() => void copyText(textContent)}
+                    >
+                      <Download size={16} /> 复制文本
+                    </button>
+                  </>
+                )}
+              </div>
             ) : !info.isFolder ? (
+              <>
               <a className="btn btn-primary btn-block guest-download" href={guestDownloadUrl(id)}>
                 <Download size={18} /> 下载文件
               </a>
+              {(info.size ?? 0) > 50 * 1024 * 1024 && (
+                <button type="button" className="btn btn-block"
+                  onClick={() => void copyText(new URL(guestDownloadUrl(id), window.location.origin).href)}>
+                  复制下载直链（支持 IDM / Aria2 多线程加速）
+                </button>
+              )}
+              </>
             ) : (
               <div className="guest-browser">
+                <a className="btn btn-primary btn-block guest-download" href={guestZipUrl(id, prefix)}>
+                  <Download size={18} /> 全部下载（ZIP 打包）
+                </a>
                 <nav className="breadcrumbs" aria-label="路径">
                   <button className="crumb" onClick={() => void loadList('')}>
                     <Home size={15} /> {info.name}
@@ -221,7 +287,7 @@ export default function Guest({ id }: { id: string }) {
                   {files.map((f) => (
                     <li key={f.key}>
                       <div className="guest-row static">
-                        <FileIcon size={20} className="muted" />
+                        <GuestThumb id={id} path={f.key} name={f.name} />
                         <span className="guest-row-name" title={f.name}>
                           {f.name}
                           <small className="muted"> {formatBytes(f.size)}</small>
@@ -240,6 +306,58 @@ export default function Guest({ id }: { id: string }) {
               </div>
             )}
           </>
+        )}
+      </div>
+      <p className="guest-footer muted">由 Nidie Drive 分享</p>
+    </div>
+  );
+}
+
+
+/** Pickup-code landing page (/s/code/:code): resolve, then open the share. */
+export function PickupPage({ code }: { code: string }) {
+  const { theme, toggle } = useTheme();
+  const [error, setError] = useState<string | null>(null);
+  const [name, setName] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    pickupLookup(code)
+      .then((info) => {
+        if (!alive) return;
+        setName(info.name);
+        window.location.replace(info.path);
+      })
+      .catch((e: unknown) => {
+        if (alive) setError(e instanceof Error ? e.message : '取件码不存在或已过期');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [code]);
+
+  return (
+    <div className="guest-page">
+      <button className="icon-btn guest-theme" onClick={toggle} aria-label="切换深色/浅色" title="切换主题">
+        {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+      </button>
+      <div className="guest-card">
+        <div className="brand guest-brand">
+          <span className="brand-mark"><HardDrive size={20} /></span>
+          <span>Nidie Drive</span>
+        </div>
+        {error ? (
+          <div className="guest-center">
+            <AlertTriangle size={36} className="warn-icon" />
+            <h1>取件失败</h1>
+            <p className="muted">{error}</p>
+            <a className="btn btn-ghost" href="/">返回首页重新输入</a>
+          </div>
+        ) : (
+          <div className="guest-center">
+            <Loader2 className="spin" size={28} />
+            <p>{name ? `正在打开「${name}」…` : '正在核对取件码…'}</p>
+          </div>
         )}
       </div>
       <p className="guest-footer muted">由 Nidie Drive 分享</p>

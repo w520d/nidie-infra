@@ -52,7 +52,7 @@ export async function constantTimeEqual(a: string, b: string): Promise<boolean> 
 
 export interface JwtPayload {
   sub?: string;
-  type: 'admin' | 'share';
+  type: 'admin' | 'share' | 'inbox';
   sid?: string;
   iat: number;
   exp: number;
@@ -175,4 +175,33 @@ export function generateShareId(length = 12): string {
     }
   }
   return id;
+}
+
+/** SHA-256 hex digest (dedup keys, token hashing). */
+export async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** 6-digit pickup code, rejection-sampled to avoid modulo bias. */
+export function generatePickupCode(): string {
+  let code = '';
+  while (code.length < 6) {
+    const bytes = crypto.getRandomValues(new Uint8Array(12));
+    for (const byte of bytes) {
+      if (byte >= 250) continue; // 250 = largest multiple of 10 <= 256
+      code += String(byte % 10);
+      if (code.length === 6) break;
+    }
+  }
+  return code;
+}
+
+/** PAT plaintext: pat_ + 32 random bytes base64url. Only its hash is stored. */
+export function generatePatToken(): string {
+  return `pat_${base64UrlEncode(crypto.getRandomValues(new Uint8Array(32)))}`;
+}
+
+export function generateTokenId(): string {
+  return generateShareId(16);
 }

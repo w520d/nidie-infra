@@ -15,6 +15,7 @@
 """
 import json
 import os
+import re
 import sys
 import time
 
@@ -102,6 +103,32 @@ def _save_state():
     os.replace(tmp2, HASH_STATE)
 
 
+
+# ---- 未成年标题拦截（2026-12-10 四岁女童漏推修复）----
+_MINOR_WORDS = ["女童","男童","幼儿","幼童","儿童","宝宝","萌娃","萝莉","小女孩","小男孩",
+                "童装","亲子装","校服","JK","学生","少女","未成年","小学","初中","高中",
+                "teen","小学生","中学生","幼女","童模","儿童模特"]
+_CN_NUM = {"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9}
+def _cn_age(s):
+    if s == "十": return 10
+    if "十" in s:
+        a, _, b = s.partition("十")
+        return (_CN_NUM.get(a,1) if a else 1)*10 + (_CN_NUM.get(b,0) if b else 0)
+    return _CN_NUM.get(s)
+def _minor_title_blocked(title):
+    t = str(title or "")
+    low = t.lower()
+    if any(w.lower() in low for w in _MINOR_WORDS):
+        return True
+    for m in re.finditer(r"(\d{1,2})\s*岁", t):
+        if int(m.group(1)) < 18:
+            return True
+    for m in re.finditer(r"([一二两三四五六七八九十]{1,3})岁", t):
+        age = _cn_age(m.group(1))
+        if age is not None and age < 18:
+            return True
+    return False
+
 def note_folders():
     """找到所有含图片的最里层文件夹（一个文件夹=一个笔记）。"""
     out = []
@@ -126,7 +153,7 @@ def note_folders():
     return sorted(out)
 
 
-def send_album(folder, imgs):
+def send_album(folder, imgs, _retry=0):
     """一个笔记发成一个相册；超过10张分多组。返回成功张数。"""
     author = os.path.basename(os.path.dirname(folder)).split("_")[0]
     if not author or author == os.path.basename(folder):
@@ -167,12 +194,16 @@ def send_album(folder, imgs):
             j = r.json()
             if j.get("ok"):
                 total_ok += len(chunk)
+                _mids=[m.get("message_id") for m in (j.get("result") or []) if isinstance(m,dict)]
+                print(f"    MSG_IDS {_mids} {os.path.basename(folder)[:40]}", flush=True)
             else:
                 print(f"  FAIL {folder}: {j}", flush=True)
                 if j.get("error_code") == 429:
                     wait = j.get("parameters", {}).get("retry_after", 30)
                     print(f"  限流，等 {wait}s", flush=True)
                     time.sleep(wait + 1)
+                    if _retry < 3:
+                        total_ok += send_album(folder, chunk, _retry + 1)
         except Exception as e:
             print(f"  ERR {folder}: {e}", flush=True)
         finally:
@@ -197,13 +228,29 @@ def main():
     limit = int(sys.argv[1]) if len(sys.argv) > 1 else 0
     gap = float(sys.argv[2]) if len(sys.argv) > 2 else 3
     notes = note_folders()
+    if not notes:
+        return  # 空队列静默，减少空推日志噪音
     if limit:
-        notes = notes[:limit]
+        # 队列积压（>=8 条）时本轮推 2 条防积压过期，平时按 limit 推
+        eff = limit + 1 if len(notes) >= 8 else limit
+        notes = notes[:eff]
     print(f"待推 {len(notes)} 个笔记", flush=True)
     done_notes = 0
     done_imgs = 0
     skipped_dup = 0
     for idx, (folder, imgs) in enumerate(notes, 1):
+        if _minor_title_blocked(os.path.basename(folder)) or _minor_title_blocked(os.path.basename(os.path.dirname(folder))):
+            print(f"[{idx}/{len(notes)}] 拦下未成年标题 {os.path.basename(folder)[:40]}，不推并清理", flush=True)
+            sent.add(folder)
+            for p in imgs:
+                sent.add(p)
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+            _save_state()
+            _cleanup_folder(folder)
+            continue
         # 内容去重：先算每张图的指纹，跳过已推过的
         fresh = []
         for p in imgs:
