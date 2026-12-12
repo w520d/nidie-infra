@@ -111,7 +111,7 @@ npm run smoke        # Miniflare 本地冒烟（本地 R2+D1，无需登录）
 
 ## V2 Milestone 3（2026-12-10 已部署，Worker v7）
 - 浏览器端缩略图：上传图片后前端 Canvas 长边缩到 400px、质量 0.75 导出 webp（旧 Safari 回退 jpeg），POST `/api/thumbnail?key=`（仅管理员会话、只收 webp/jpeg ≤512KB、原文件须存在），服务端算确定性 key `.thumbs/<sha256(原key)>.webp` 落盘，客户端不能自选目标；快传小文件同样生成。管理端网格与访客文件夹页优先渲染缩略图（访客走 `/s/:id/thumb?path=`，每次复查分享密码/过期/撤销，不扣下载次数），缺失时回退原图（管理端）/图标（访客端，避免烧次数）。`.thumbs/` 在文件 API、搜索、WebDAV、ZIP 中全部不可见且不可直接写；重命名/移动缩略图跟随，进回收站即删除（恢复后回退图标，重新上传即再生——懒清理，不做服务端转码）。缩略图字节计入已用空间、不计文件数。
-- 文件夹一键打包：`GET /s/:id/zip`（可带 `?prefix=` 子目录）与管理端 `GET /api/zip?prefix=`，ZIP STORE 无压缩 + Data Descriptor 流式输出（`src/worker/zip.ts`，增量 CRC32、pull 背压、内存恒定）。严格复用分享校验：密码错误/过期/撤销不扣次，整包只扣 1 次（同 IP 30 秒防抖与单文件下载一致，快传文件夹严格计数）；先收集并校验上限再扣次。上限：单文件/总大小 <4GB（ZIP32）、文件数 ≤5000，超限 413 明确报错不扣次。条目名净化防 zip-slip（`../`、绝对路径、盘符一律跳过）、中文名 UTF-8 flag、空文件夹保留目录条目、空包为合法空 ZIP。访客页与管理端工具栏均有打包下载按钮。
+- 文件夹一键打包：`GET /s/:id/zip`（可带 `?prefix=` 子目录）与管理端 `GET /api/zip?prefix=`，ZIP STORE 无压缩 + Data Descriptor 流式输出（`src/worker/zip.ts`，增量 CRC32、pull 背压、内存恒定）。严格复用分享校验：密码错误/过期/撤销不扣次，整包只扣 1 次（同 IP 30 秒防抖与单文件下载一致，快传文件夹严格计数）；先收集并校验上限再扣次。上限（2026-12-11 Sprint1 P0）：访客与管理员均 ≤40 文件/200MB（免费版单请求 50 子请求硬上限），单文件 <4GB（ZIP32），超限 413 明确报错不扣次；ZIP 响应带 CSP sandbox + nosniff。条目名净化防 zip-slip（`../`、绝对路径、盘符一律跳过）、中文名 UTF-8 flag、空文件夹保留目录条目、空包为合法空 ZIP。访客页与管理端工具栏均有打包下载按钮。
 - 测试：typecheck 通过；冒烟新增 M3 32 项（缩略图权限/跟随/清理、ZIP 结构+CRC+中文名+计数+zip-slip+过期不扣次），ZIP 另经 Python zipfile 与 unzip 独立验证。
 
 ## V2 Milestone 4（2026-12-10 已部署，Worker v7）
@@ -132,7 +132,7 @@ npm run smoke        # Miniflare 本地冒烟（本地 R2+D1，无需登录）
 ## P0 APAC 桶迁移（2026-12-10）
 - 新桶 `nidie-drive-apac`（location APAC），CORS 单域名+ETag、5 条 Lifecycle 已配并回读验证。
 - 旧 ENAM 桶 3 对象全量 copy，etag/字节一致；旧桶保留未删，稳定 24h 后再删。
-- Worker DRIVE 绑定已切新桶，R2_BUCKET_NAME=nidie-drive-apac；ZIP 总量上限 200MB、缩略图缓存 Key 含 etag。
+- Worker DRIVE 绑定已切新桶，R2_BUCKET_NAME=nidie-drive-apac；ZIP 上限 40 文件/200MB（访客/管理员一致）、缩略图缓存 Key 含 etag。
 - 直传 Token 需用户控制台创建（Object Read & Write 只选 nidie-drive-apac），设 R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY/R2_ACCOUNT_ID 三个 secret 后自动启用。
 
 ## 夜班迭代（2026-12-10 深夜，待部署审批）

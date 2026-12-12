@@ -39,6 +39,14 @@ MEDIA = os.path.join(BASE, "datas", "media_datas")
 CFG = os.path.join(BASE, "tg_config.json")
 STATE = os.path.join(BASE, ".pushed.json")
 HASH_STATE = os.path.join(BASE, ".pushed_hashes.json")
+# 三线共享指纹（2026-12-11）：小红书/微博/秀人同在服务器家目录下，
+# 共享同一 union 文件，防同一图从不同平台各推一次；组内互查见 main。
+SHARED_HASH_STATE = os.environ.get(
+    "SHARED_HASH_STATE",
+    os.path.join(os.path.dirname(BASE), ".shared_pushed_hashes.json"))
+_SIBLING_HASH_STATES = [
+    os.path.join(os.path.dirname(BASE), d, ".pushed_hashes.json")
+    for d in ("spider_xhs", "weibo", "xiuren")]
 HASH_MAX = 50000  # 指纹上限，约 149 天的量；超了删最旧的
 
 with open(CFG, encoding="utf-8") as f:
@@ -63,6 +71,50 @@ if os.path.exists(HASH_STATE):
     except Exception:
         hash_list = []
 sent_hashes = set(hash_list)
+
+
+def _read_hash_file(path):
+    try:
+        return [int(x) for x in json.load(open(path, encoding="utf-8"))]
+    except Exception:
+        return []
+
+
+def _refresh_hashes():
+    """并入共享文件 + 另两线的指纹（历史存量靠兄弟文件，之后靠共享文件）。"""
+    for path in [SHARED_HASH_STATE] + _SIBLING_HASH_STATES:
+        if os.path.abspath(path) != os.path.abspath(HASH_STATE):
+            sent_hashes.update(_read_hash_file(path))
+
+
+def _save_shared_hashes(new_hashes):
+    """新指纹追加进三线共享文件：文件锁串行化 + 原子写，失败不阻断推送
+    （本线 .pushed_hashes.json 已保存，另两线刷新时会读到）。"""
+    new_hashes = [h for h in new_hashes if h is not None]
+    if not new_hashes:
+        return
+    try:
+        lock_fp = open(SHARED_HASH_STATE + ".lock", "a+")
+        try:
+            try:
+                import fcntl
+                fcntl.flock(lock_fp, fcntl.LOCK_EX)
+            except Exception:
+                pass
+            cur = _read_hash_file(SHARED_HASH_STATE)
+            seen = set(cur)
+            merged = cur + [h for h in new_hashes if h not in seen]
+            tmp = SHARED_HASH_STATE + f".tmp{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(merged[-HASH_MAX:], f)
+            os.replace(tmp, SHARED_HASH_STATE)
+        finally:
+            lock_fp.close()
+    except Exception as e:
+        print(f"  共享指纹写入失败（不阻断）: {e}", flush=True)
+
+
+_refresh_hashes()
 
 
 def _dhash(path):
@@ -106,10 +158,11 @@ def _ham(a, b):
     return bin(a ^ b).count("1")
 
 
-def _is_dup_hash(h):
+def _is_dup_hash(h, extra=()):
     if h is None:
         return False
-    return any(_ham(h, s) <= 5 for s in sent_hashes)
+    return (any(_ham(h, s) <= 5 for s in sent_hashes)
+            or any(_ham(h, s) <= 5 for s in extra))
 
 
 def _save_state():
@@ -174,6 +227,31 @@ def note_folders():
     return sorted(out)
 
 
+
+def _send_fp(path, chunk_bytes):
+    """大相册发送前内存压缩（2026-12-11）：服务器上行 3Mbps，39MB 相册
+    在 60s timeout 内发不完会反复堵队首。整组 >8MB 时把 >800KB 的图
+    压到最长边 1920 / JPEG q82（Telegram 本就会再压，观感损失可忽略）；
+    单图 >9.5MB 必压（TG photo 上限 10MB）。原文件不动，dHash 不受影响。
+    返回 (fileobj, filename)。失败回退原文件。"""
+    try:
+        size = os.path.getsize(path)
+        if size <= 800_000 or (chunk_bytes <= 8_000_000 and size <= 9_500_000):
+            return open(path, "rb"), os.path.basename(path)
+        import io
+        from PIL import Image
+        im = Image.open(path).convert("RGB")
+        im.thumbnail((1920, 1920), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=82, optimize=True)
+        data = buf.getvalue()
+        if len(data) >= size:
+            return open(path, "rb"), os.path.basename(path)
+        print(f"    压缩发送 {os.path.basename(path)} {size//1024}KB->{len(data)//1024}KB", flush=True)
+        return io.BytesIO(data), os.path.splitext(os.path.basename(path))[0] + ".jpg"
+    except Exception:
+        return open(path, "rb"), os.path.basename(path)
+
 def send_album(folder, imgs, _retry=0):
     """一个笔记发成一个相册；超过10张分多组。返回成功张数。"""
     author = os.path.basename(os.path.dirname(folder)).split("_")[0]
@@ -182,6 +260,7 @@ def send_album(folder, imgs, _retry=0):
     total_ok = 0
     for start in range(0, len(imgs), 10):
         chunk = imgs[start:start + 10]
+        chunk_bytes = sum(os.path.getsize(x) for x in chunk if os.path.exists(x))
         files = {}
         media = []
         fps = []
@@ -190,9 +269,9 @@ def send_album(folder, imgs, _retry=0):
                 print(f"    跳过缺失文件 {os.path.basename(path)}", flush=True)
                 continue
             key = f"p{i}"
-            fp = open(path, "rb")
+            fp, send_name = _send_fp(path, chunk_bytes)
             fps.append(fp)
-            files[key] = (os.path.basename(path), fp)
+            files[key] = (send_name, fp)
             item = {"type": "photo", "media": f"attach://{key}"}
             if start == 0 and i == 0:
                 item["caption"] = author
@@ -249,8 +328,11 @@ def main():
     limit = int(sys.argv[1]) if len(sys.argv) > 1 else 0
     gap = float(sys.argv[2]) if len(sys.argv) > 2 else 3
     notes = note_folders()
+    if not notes:
+        return  # 空队列静默，减少空推日志噪音
     if limit:
-        notes = notes[:limit]
+        eff = limit + 1 if len(notes) >= 8 else limit  # 积压>=8 本轮多推1条
+        notes = notes[:eff]
     print(f"待推 {len(notes)} 个笔记", flush=True)
     done_notes = 0
     done_imgs = 0
@@ -269,7 +351,9 @@ def main():
             _cleanup_folder(folder)
             continue
         # 内容去重：先算每张图的指纹，跳过已推过的
+        _refresh_hashes()  # 另两线刚推的也算数
         fresh = []
+        group_hashes = []  # 组内互查：同组连拍近似图只推第一张
         for p in imgs:
             if _is_text_card(p):
                 # 推送端兜底（2026-12-08）：纯文字图绝不推出，删文件并记录防重扫
@@ -281,9 +365,11 @@ def main():
                     pass
                 continue
             h = _dhash(p)
-            if _is_dup_hash(h):
+            if _is_dup_hash(h, group_hashes):
                 skipped_dup += 1
                 continue
+            if h is not None:
+                group_hashes.append(h)
             fresh.append((p, h))
         if not fresh:
             # 整条笔记的图都推过：记下路径防下次再扫，删掉本地文件
@@ -308,11 +394,14 @@ def main():
             sent.add(folder)
             for p in imgs:
                 sent.add(p)
+            new_hashes = []
             for p, h in fresh:
                 if h is not None and h not in sent_hashes:
                     sent_hashes.add(h)
                     hash_list.append(h)
+                    new_hashes.append(h)
             _save_state()
+            _save_shared_hashes(new_hashes)
             for p in send_paths:
                 try:
                     os.remove(p)

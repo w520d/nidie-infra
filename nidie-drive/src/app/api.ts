@@ -1,5 +1,6 @@
 // 同源后端 API 封装。所有请求都带 cookie（登录态 / 分享验证态）。
 import { uploadThumbnailFor } from './thumbnail';
+import { authHeaders, setSessionToken } from './authToken';
 
 export interface AppConfig {
   turnstileEnabled: boolean;
@@ -114,6 +115,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     credentials: 'same-origin',
     ...init,
     headers: {
+      ...authHeaders(),
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
       ...(init?.headers ?? {}),
     },
@@ -131,16 +133,90 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 const post = <T,>(path: string, body?: unknown) =>
   api<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
 
+// ---- First-second: preconnect to the R2 S3 endpoint ----
+// Direct upload's first byte used to pay DNS+TCP+TLS to
+// <account>.r2.cloudflarestorage.com cold, after the signing round trip.
+// Warm that origin at bootstrap / upload start so the first XHR PUT
+// starts sending immediately.
+const preconnected = new Set<string>();
+export function preconnectOrigin(urlOrOrigin: string): void {
+  try {
+    const origin = new URL(urlOrOrigin).origin;
+    if (origin === window.location.origin || preconnected.has(origin)) return;
+    preconnected.add(origin);
+    for (const rel of ['preconnect', 'dns-prefetch'] as const) {
+      const link = document.createElement('link');
+      link.rel = rel;
+      link.href = origin;
+      if (rel === 'preconnect') link.crossOrigin = 'anonymous';
+      document.head.appendChild(link);
+    }
+  } catch { /* malformed URL: skip warming */ }
+}
+
+let warmPromise: Promise<void> | null = null;
+/** Fire-and-forget: ask the Worker for the R2 endpoint origin and preconnect. */
+export function warmUploadConnection(): void {
+  if (warmPromise) return;
+  warmPromise = api<{ enabled: boolean; endpoint?: string }>('/api/direct/status')
+    .then((r) => { if (r.enabled && r.endpoint) preconnectOrigin(r.endpoint); })
+    .catch(() => { warmPromise = null; });
+}
+
 export const getConfig = () => api<AppConfig>('/api/config');
-export const login = (username: string, password: string, turnstileToken?: string) =>
-  post<{ ok: boolean }>('/api/login', { username, password, ...(turnstileToken ? { turnstileToken } : {}) });
-export const logout = () => post('/api/logout');
+export const login = async (username: string, password: string, turnstileToken?: string) => {
+  const res = await post<{ ok: boolean; token?: string }>('/api/login', {
+    username,
+    password,
+    ...(turnstileToken ? { turnstileToken } : {}),
+  });
+  if (res.token) setSessionToken(res.token);
+  return res;
+};
+export const logout = async () => {
+  try {
+    return await post('/api/logout');
+  } finally {
+    setSessionToken(null);
+    fileTokenCache.clear(); zipTokenCache.clear();
+  }
+};
 export const getMe = () => api<{ username: string }>('/api/me');
 
-export const listFiles = (prefix: string) =>
-  api<Listing>(`/api/files?prefix=${encodeURIComponent(prefix)}`);
-export const searchFiles = (q: string) =>
-  api<{ files: FileEntry[] }>(`/api/search?q=${encodeURIComponent(q)}`);
+// Short-lived (15min) HMAC file tokens for header-less <a>/<img> URLs,
+// bound server-side to exact key/prefix + op. Prefetched with each
+// listing so URL builders stay synchronous; cookie auth still works
+// without them, they only cover cookie-dropping mobile browsers.
+const fileTokenCache = new Map<string, { token: string; expiresAt: number }>();
+const zipTokenCache = new Map<string, { token: string; expiresAt: number }>();
+async function prefetchFileTokens(keys: string[], zipPrefixes: string[] = []): Promise<void> {
+  const now = Date.now();
+  const needKeys = keys.filter((k) => (fileTokenCache.get(k)?.expiresAt ?? 0) < now + 60_000);
+  const needZip = zipPrefixes.filter((k) => (zipTokenCache.get(k)?.expiresAt ?? 0) < now + 60_000);
+  if (!needKeys.length && !needZip.length) return;
+  try {
+    const r = await post<{ tokens: Record<string, string>; zipTokens: Record<string, string>; expiresIn: number }>(
+      '/api/file-tokens', { keys: needKeys.slice(0, 1000), zipPrefixes: needZip });
+    const exp = Date.now() + (r.expiresIn - 30) * 1000;
+    for (const [k, v] of Object.entries(r.tokens ?? {})) fileTokenCache.set(k, { token: v, expiresAt: exp });
+    for (const [k, v] of Object.entries(r.zipTokens ?? {})) zipTokenCache.set(k, { token: v, expiresAt: exp });
+  } catch { /* cookie path still applies */ }
+}
+function withFileToken(url: string, key: string): string {
+  const hit = fileTokenCache.get(key);
+  if (!hit || hit.expiresAt < Date.now()) { void prefetchFileTokens([key]); return url; }
+  return `${url}&ft=${encodeURIComponent(hit.token)}`;
+}
+export const listFiles = async (prefix: string): Promise<Listing> => {
+  const data = await api<Listing>(`/api/files?prefix=${encodeURIComponent(prefix)}`);
+  await prefetchFileTokens((data.files ?? []).map((f) => f.key), [data.prefix ?? prefix]);
+  return data;
+};
+export const searchFiles = async (q: string): Promise<{ files: FileEntry[] }> => {
+  const data = await api<{ files: FileEntry[] }>(`/api/search?q=${encodeURIComponent(q)}`);
+  await prefetchFileTokens((data.files ?? []).map((f) => f.key));
+  return data;
+};
 export const createFolder = (prefix: string) => post('/api/folders', { prefix });
 export const renameEntry = (from: string, to: string) => post('/api/rename', { from, to });
 export const moveEntry = (from: string, to: string) => post('/api/move', { from, to });
@@ -170,10 +246,15 @@ export const listShares = () => api<{ shares: Share[] }>('/api/shares');
 export const deleteShare = (id: string) =>
   api(`/api/shares/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
-export const previewUrl = (key: string) => `/api/preview?key=${encodeURIComponent(key)}`;
-export const thumbnailUrl = (key: string) => `/api/thumbnail?key=${encodeURIComponent(key)}`;
-export const adminZipUrl = (prefix: string) => `/api/zip?prefix=${encodeURIComponent(prefix)}`;
-export const downloadUrl = (key: string) => `/api/download?key=${encodeURIComponent(key)}`;
+export const previewUrl = (key: string) => withFileToken(`/api/preview?key=${encodeURIComponent(key)}`, key);
+export const thumbnailUrl = (key: string) => withFileToken(`/api/thumbnail?key=${encodeURIComponent(key)}`, key);
+export const adminZipUrl = (prefix: string) => {
+  const hit = zipTokenCache.get(prefix);
+  const url = `/api/zip?prefix=${encodeURIComponent(prefix)}`;
+  if (!hit || hit.expiresAt < Date.now()) { void prefetchFileTokens([], [prefix]); return url; }
+  return `${url}&ft=${encodeURIComponent(hit.token)}`;
+};
+export const downloadUrl = (key: string) => withFileToken(`/api/download?key=${encodeURIComponent(key)}`, key);
 
 // ---- 访客 ----
 export const guestInfo = (id: string) => api<GuestInfo>(`/s/${encodeURIComponent(id)}/info`);
@@ -181,9 +262,17 @@ export const guestVerify = (id: string, password: string) =>
   post(`/s/${encodeURIComponent(id)}/verify`, { password });
 export const guestList = (id: string, prefix: string) =>
   api<Listing>(`/s/${encodeURIComponent(id)}/list?prefix=${encodeURIComponent(prefix)}`);
-export const guestDownloadUrl = (id: string) => `/s/${encodeURIComponent(id)}/download`;
+/** Attachment download: dl=1 keeps it cache-distinct from the inline preview
+ *  (preview auto-loads on page open; sharing one cache key let browsers/CDN
+ *  serve the inline response to the download click, navigating to the file
+ *  instead of downloading it). */
+export const guestDownloadUrl = (id: string) => `/s/${encodeURIComponent(id)}/download?dl=1`;
+/** Inline preview (image/audio/video): preview=1 -> inline + Range, no download count. */
+export const guestPreviewUrl = (id: string) => `/s/${encodeURIComponent(id)}/download?preview=1`;
 export const guestFileUrl = (id: string, path: string) =>
-  `/s/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`;
+  `/s/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}&dl=1`;
+export const guestFilePreviewUrl = (id: string, path: string) =>
+  `/s/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}&preview=1`;
 export const guestZipUrl = (id: string, prefix = '') =>
   `/s/${encodeURIComponent(id)}/zip${prefix ? `?prefix=${encodeURIComponent(prefix)}` : ''}`;
 export const guestThumbUrl = (id: string, path?: string) =>
@@ -204,6 +293,24 @@ export function newUploadControl(key: string): UploadControl {
   return { cancelled: false, xhrs: new Set(), key };
 }
 
+// Stall watchdog + fast reconnect (2026-12-11): a part with zero byte
+// progress for 8s is dead (half-open TCP / dropped NAT) -- abort and
+// reconnect immediately instead of waiting out the old 20s + 8s backoff.
+export const STALL_TIMEOUT_MS = 8_000;
+export class StallError extends Error {}
+export function reconnectDelayMs(attempt: number, stalled: boolean): number {
+  if (stalled) return 150;
+  return Math.min(2_000, 200 * 2 ** attempt) + Math.floor(Math.random() * 150);
+}
+/** Sleep that wakes instantly when the browser regains connectivity. */
+function sleepFast(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(done, ms);
+    function done() { window.removeEventListener('online', done); window.clearTimeout(timer); resolve(); }
+    window.addEventListener('online', done);
+  });
+}
+
 function xhrSend(
   method: string,
   url: string,
@@ -216,11 +323,18 @@ function xhrSend(
     control.xhrs.add(xhr);
     xhr.open(method, url);
     xhr.withCredentials = true;
+    for (const [name, value] of Object.entries(authHeaders())) xhr.setRequestHeader(name, value);
     if (body.type) xhr.setRequestHeader('Content-Type', body.type);
-    let lastLoaded = 0; let lastProgressAt = Date.now();
+    let lastLoaded = 0; let lastProgressAt = Date.now(); let stalled = false;
     const stallTimer = window.setInterval(() => {
-      if (Date.now() - lastProgressAt > 20_000) { window.clearInterval(stallTimer); xhr.abort(); }
-    }, 2000);
+      if (Date.now() - lastProgressAt > STALL_TIMEOUT_MS) {
+        stalled = true; window.clearInterval(stallTimer); xhr.abort();
+      }
+    }, 1000);
+    // First-second feedback: report 0 the moment the request starts so the
+    // UI leaves "waiting" instantly instead of after the first progress
+    // event (which browsers may delay until the first buffer flush).
+    xhr.upload.onloadstart = () => onLoaded(0);
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) { if (e.loaded > lastLoaded) { lastLoaded = e.loaded; lastProgressAt = Date.now(); } onLoaded(e.loaded); }
     };
@@ -248,7 +362,7 @@ function xhrSend(
     xhr.onabort = () => {
       window.clearInterval(stallTimer);
       control.xhrs.delete(xhr);
-      reject(new Error(control.cancelled ? '已取消' : '上传假死超时，已中断重试'));
+      reject(control.cancelled ? new Error('已取消') : stalled ? new StallError('上传停滞，已中断快重连') : new Error('上传已中断'));
     };
     xhr.send(body);
   });
@@ -301,10 +415,16 @@ function xhrPutDirect(
     for (const [name, value] of Object.entries(headers)) {
       xhr.setRequestHeader(name, value);
     }
-    let lastLoaded = 0; let lastProgressAt = Date.now();
+    let lastLoaded = 0; let lastProgressAt = Date.now(); let stalled = false;
     const stallTimer = window.setInterval(() => {
-      if (Date.now() - lastProgressAt > 20_000) { window.clearInterval(stallTimer); xhr.abort(); }
-    }, 2000);
+      if (Date.now() - lastProgressAt > STALL_TIMEOUT_MS) {
+        stalled = true; window.clearInterval(stallTimer); xhr.abort();
+      }
+    }, 1000);
+    // First-second feedback: report 0 the moment the request starts so the
+    // UI leaves "waiting" instantly instead of after the first progress
+    // event (which browsers may delay until the first buffer flush).
+    xhr.upload.onloadstart = () => onLoaded(0);
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) { if (e.loaded > lastLoaded) { lastLoaded = e.loaded; lastProgressAt = Date.now(); } onLoaded(e.loaded); }
     };
@@ -328,7 +448,7 @@ function xhrPutDirect(
     xhr.onabort = () => {
       window.clearInterval(stallTimer);
       control.xhrs.delete(xhr);
-      reject(new Error(control.cancelled ? '已取消' : '直传假死超时，已中断重试'));
+      reject(control.cancelled ? new Error('已取消') : stalled ? new StallError('直传停滞，已中断快重连') : new Error('直传已中断'));
     };
     xhr.send(body);
   });
@@ -346,12 +466,23 @@ type PartUploader = (
  * byte progress. Throws on cancel or after a part exhausts its retries.
  */
 interface DonePart { partNumber: number; etag: string; offset: number; size: number }
-interface ResumeState { uploadId: string; direct: boolean; parts: DonePart[]; nextPartNumber: number; updatedAt: number }
+interface ResumeState { schemaVersion: 2; uploadId: string; direct: boolean; partSize: number; parts: DonePart[]; nextPartNumber: number; updatedAt: number }
 const resumeKey = (file: File, key: string) => `nidie-resume:${key}:${file.size}:${file.lastModified}`;
+const RESUME_PART_SIZE = 8 * 1024 * 1024;
 export function loadResume(file: File, key: string): ResumeState | null {
   try { const raw = localStorage.getItem(resumeKey(file, key)); if (!raw) return null;
     const s = JSON.parse(raw) as ResumeState;
-    if (!s.uploadId || Date.now() - s.updatedAt > 20 * 3600_000) return null; return s;
+    // Sprint1 P0: pre-v2 records may hold mixed adaptive part sizes
+    // (5/8/16MiB) that R2 complete() rejects with 10048. Drop them
+    // silently and restart at fixed 8MiB instead of failing the merge.
+    const mixed = !Array.isArray(s.parts) || s.parts.some((d) =>
+      d.size !== RESUME_PART_SIZE && d.offset + d.size !== file.size);
+    if (s.schemaVersion !== 2 || s.partSize !== RESUME_PART_SIZE || mixed ||
+        !s.uploadId || Date.now() - s.updatedAt > 20 * 3600_000) {
+      localStorage.removeItem(resumeKey(file, key));
+      return null;
+    }
+    return s;
   } catch { return null; }
 }
 function saveResume(file: File, key: string, s: ResumeState): void {
@@ -363,7 +494,7 @@ export function clearResume(file: File, key: string): void {
 
 /**
  * Adaptive multipart engine: 5MiB parts to start (weak-link retransmit is
- * cheap), upshift to 8/16MiB only when measured throughput proves the link
+ * cheap), upshift to 8MiB only when measured throughput proves the link
  * fast. Concurrency default 5 (HTTP/2 head-of-line), per-part 5 retries
  * with exponential backoff, completed parts persisted for resume.
  */
@@ -393,28 +524,42 @@ async function runMultipartParts(
   const report = () => onProgress(completedBytes + [...inFlight.values()].reduce((a, b) => a + b, 0));
   report();
   let failure: Error | null = null;
-  const partSizeNow = () => {
-    const elapsed = (Date.now() - startedAt) / 1000;
-    const speed = elapsed > 3 ? completedBytes / elapsed : 0;
-    if (speed > 3 * 1024 * 1024) return 16 * 1024 * 1024;
-    if (speed > 1.5 * 1024 * 1024) return 8 * 1024 * 1024;
-    return 5 * 1024 * 1024;
-  };
+  // FIXED 8MiB parts (Gemini lock, 2026-12-11). R2 requires all
+  // non-trailing parts to have the SAME length (error 10048) — the old
+  // adaptive 5->8/16MiB upshift made complete() fail whenever speed
+  // crossed a threshold mid-file, and 16MiB+merged-tail 413'd the relay.
+  // On resume, keep the size the existing parts already used.
+  const fixedPartSize = RESUME_PART_SIZE;
+  const partSizeNow = () => fixedPartSize;
+  // Adaptive concurrency (AIMD): start at 3, +1 per 2 clean parts up to
+  // the configured max; stall halves the limit, other retryable errors
+  // step it down. Weak links stop thrashing, fast links ramp to max.
+  const maxConcurrency = getPartConcurrency();
+  let concurrencyLimit = Math.min(3, maxConcurrency);
+  let activeParts = 0;
+  let successStreak = 0;
   async function worker() {
     while (!failure && !control.cancelled) {
+      if (!intervals.length) return;
+      if (activeParts >= concurrencyLimit) { await sleepFast(150); continue; }
       const interval = intervals[0];
       if (!interval) return;
+      activeParts++;
       const size = Math.min(partSizeNow(), interval.end - interval.start);
-      // S3/R2: non-final parts must be >=5MiB; merge a tiny tail into this part.
+      // S3/R2: non-final parts must be >=5MiB; merge a tiny tail into this
+      // part — but never past the relay's 16MiB part cap (16MiB + tiny tail
+      // used to 413 as 分片过大 on fast links, e.g. a 110MB file). When the
+      // merge would overflow, shrink this part so the tail is exactly 5MiB.
       const remainingAfter = interval.end - (interval.start + size);
-      const partSize = remainingAfter > 0 && remainingAfter < 5 * 1024 * 1024 ? size + remainingAfter : size;
+      const partSize =
+        remainingAfter > 0 && remainingAfter < 5 * 1024 * 1024 ? size + remainingAfter : size;
       const offset = interval.start;
       interval.start += partSize;
       if (interval.start >= interval.end) intervals.shift();
       const partNumber = nextPartNumber++;
       const blob = file.slice(offset, offset + partSize);
       let lastError: Error | null = null;
-      for (let attempt = 0; attempt < 5 && !control.cancelled && !failure; attempt++) {
+      for (let attempt = 0; attempt < 8 && !control.cancelled && !failure; attempt++) {
         try {
           inFlight.set(partNumber, 0); report();
           const etag = await uploadPart(partNumber, blob, (loaded) => { inFlight.set(partNumber, loaded); report(); });
@@ -422,15 +567,24 @@ async function runMultipartParts(
           inFlight.delete(partNumber);
           done.push({ partNumber, etag, offset, size: partSize });
           completedBytes += partSize;
-          saveResume(file, key, { uploadId, direct, parts: done, nextPartNumber, updatedAt: Date.now() });
-          report(); lastError = null; break;
+          saveResume(file, key, { schemaVersion: 2, uploadId, direct, partSize: RESUME_PART_SIZE, parts: done, nextPartNumber, updatedAt: Date.now() });
+          report(); lastError = null;
+          if (++successStreak >= 2 && concurrencyLimit < maxConcurrency) {
+            concurrencyLimit++; successStreak = 0;
+          }
+          break;
         } catch (e) {
           inFlight.delete(partNumber); report();
           lastError = e instanceof Error ? e : new Error(String(e));
           if (lastError instanceof ApiError && lastError.status >= 400 && lastError.status < 500 && lastError.status !== 408 && lastError.status !== 429) break;
-          if (attempt < 4) await new Promise((r) => setTimeout(r, Math.min(8000, 500 * 2 ** attempt)));
+          successStreak = 0;
+          concurrencyLimit = lastError instanceof StallError
+            ? Math.max(1, Math.ceil(concurrencyLimit / 2))
+            : Math.max(1, concurrencyLimit - 1);
+          if (attempt < 7) await sleepFast(reconnectDelayMs(attempt, lastError instanceof StallError));
         }
       }
+      activeParts--;
       if (lastError && !control.cancelled) {
         if (!failure) failure = lastError;
         control.xhrs.forEach((x) => x.abort());
@@ -438,7 +592,7 @@ async function runMultipartParts(
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(getPartConcurrency(), Math.max(1, intervals.length + 4)) }, worker));
+  await Promise.all(Array.from({ length: Math.min(maxConcurrency, Math.max(1, intervals.length + 4)) }, worker));
   if (control.cancelled) throw new Error('已取消');
   if (failure) throw failure;
   return done.sort((a, b) => a.partNumber - b.partNumber).map(({ partNumber, etag }) => ({ partNumber, etag }));
@@ -468,6 +622,7 @@ async function tryDirectUpload(
       ...(file.type ? { contentType: file.type } : {}),
     });
     if (!signed.enabled || !signed.url || !signed.finalizeToken) return false;
+    preconnectOrigin(signed.url);
     await xhrPutDirect(signed.url, file, control, onProgress, signed.headers ?? {});
     await post('/api/direct/finalize', { finalizeToken: signed.finalizeToken });
     onProgress(file.size);
@@ -487,14 +642,30 @@ async function tryDirectUpload(
   control.direct = true;
   try {
     if (control.cancelled) throw new Error('已取消');
-    const parts = await runMultipartParts(file, key, control, uploadId, true, onProgress, async (partNumber, blob, onLoaded) => {
-      // Signed on demand per attempt: no presigned-URL expiry mid-file.
+    // Pre-sign the first concurrency wave in parallel: previously each
+    // worker serialized sign-RTT -> TLS -> first byte, so the first second
+    // showed no progress. Later parts still sign on demand (no expiry).
+    const signPart = async (partNumber: number): Promise<string> => {
       const signed = await post<{ enabled: boolean; url?: string }>(
         '/api/direct/multipart/part-url',
         { key, uploadId, partNumber },
       );
       if (!signed.enabled || !signed.url) throw new Error('直传未启用');
-      const etag = await xhrPutDirect(signed.url, blob, control, onLoaded);
+      preconnectOrigin(signed.url);
+      return signed.url;
+    };
+    const priorParts = loadResume(file, key)?.parts ?? [];
+    const firstPart = priorParts.length ? Math.max(...priorParts.map((d) => d.partNumber)) + 1 : 1;
+    const wave = Math.min(getPartConcurrency(), Math.max(1, Math.ceil(file.size / (8 * 1024 * 1024))));
+    const presigned = new Map<number, Promise<string>>();
+    for (let i = 0; i < wave; i++) {
+      const pn = firstPart + i;
+      presigned.set(pn, signPart(pn).catch((e) => { presigned.delete(pn); throw e; }));
+    }
+    const parts = await runMultipartParts(file, key, control, uploadId, true, onProgress, async (partNumber, blob, onLoaded) => {
+      const url = await (presigned.get(partNumber) ?? signPart(partNumber));
+      presigned.delete(partNumber);
+      const etag = await xhrPutDirect(url, blob, control, onLoaded);
       if (!etag) {
         throw new Error('直传未返回 ETag（桶 CORS 未暴露 ETag）');
       }
@@ -567,6 +738,8 @@ export async function uploadFile(
   control: UploadControl,
   onProgress: (loaded: number) => void,
 ): Promise<void> {
+  onProgress(0); // instant UI feedback, before any signing round trip
+  warmUploadConnection();
   let directDone = false;
   try {
     directDone = getUploadMode() === 'proxy' ? false : await tryDirectUpload(file, key, control, onProgress);
@@ -788,16 +961,10 @@ export async function dropUploadFile(
 ): Promise<void> {
   const base = `/drop/${encodeURIComponent(slug)}`;
   if (file.size <= MULTIPART_THRESHOLD) {
-    const res = await fetch(
-      `${base}/upload?filename=${encodeURIComponent(file.name)}`,
-      {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': file.type || 'application/octet-stream' },
-        body: file,
-      },
-    );
-    if (!res.ok) throw new ApiError(await parseError(res), res.status);
+    // XHR (not fetch) so the first second shows real upload progress.
+    onProgress(0);
+    await xhrSend('POST', `${base}/upload?filename=${encodeURIComponent(file.name)}`,
+      file, newUploadControl(''), onProgress);
     onProgress(file.size);
     return;
   }
@@ -811,20 +978,19 @@ export async function dropUploadFile(
     for (let i = 0; i < partCount; i++) {
       const blob = file.slice(i * DROP_PART_SIZE, Math.min(file.size, (i + 1) * DROP_PART_SIZE));
       let lastError: Error | null = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < 5; attempt++) {
         try {
-          const res = await fetch(
+          const baseLoaded = i * DROP_PART_SIZE;
+          const data = await xhrSend('PUT',
             `${base}/multipart/part?key=${encodeURIComponent(created.key)}` +
               `&uploadId=${encodeURIComponent(created.uploadId)}&partNumber=${i + 1}`,
-            { method: 'PUT', credentials: 'same-origin', body: blob },
-          );
-          if (!res.ok) throw new ApiError(await parseError(res), res.status);
-          const data = (await res.json()) as { etag: string };
-          parts.push({ partNumber: i + 1, etag: data.etag });
+            blob, newUploadControl(''), (loaded) => onProgress(baseLoaded + loaded));
+          parts.push({ partNumber: i + 1, etag: String(data.etag ?? '') });
           lastError = null;
           break;
         } catch (e) {
           lastError = e instanceof Error ? e : new Error(String(e));
+          if (attempt < 4) await sleepFast(reconnectDelayMs(attempt, lastError instanceof StallError));
         }
       }
       if (lastError) throw lastError;

@@ -40,6 +40,7 @@ import {
   login,
   logout,
   newUploadControl,
+  previewUrl,
   recalibrateStats,
   quickUploadFile,
   quickUploadText,
@@ -47,6 +48,7 @@ import {
   takeSharedPayload,
   thumbnailUrl,
   uploadFile,
+  warmUploadConnection,
   type AppConfig,
   type FileEntry,
   type QuickResult,
@@ -113,7 +115,7 @@ function GridThumb({ entry }: { entry: Entry }) {
   return (
     <img
       className="grid-thumb"
-      src={stage === 'thumb' ? thumbnailUrl(entry.key) : `/api/preview?key=${encodeURIComponent(entry.key)}`}
+      src={stage === 'thumb' ? thumbnailUrl(entry.key) : previewUrl(entry.key)}
       alt=""
       loading="lazy"
       onError={() => setStage(stage === 'thumb' ? 'orig' : 'icon')}
@@ -182,7 +184,14 @@ function LoginPage({ config, onLoggedIn }: { config: AppConfig; onLoggedIn: (use
     setBusy(true);
     setError(null);
     try {
-      await login(username.trim(), password, token ?? undefined);
+      await login(username.trim(), password.trim(), token ?? undefined);
+      // Verify the session actually stuck: cookie first, Bearer-token
+      // fallback for mobile browsers that drop cookies.
+      try {
+        await getMe();
+      } catch {
+        throw new Error('登录成功但浏览器未保存登录状态，请允许 Cookie/本地存储后重试，或用系统浏览器打开');
+      }
       onLoggedIn(username.trim());
     } catch (err) {
       setError(err instanceof Error ? err.message : '登录失败');
@@ -209,6 +218,9 @@ function LoginPage({ config, onLoggedIn }: { config: AppConfig; onLoggedIn: (use
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             autoComplete="username"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             autoFocus
             placeholder="用户名"
           />
@@ -220,6 +232,9 @@ function LoginPage({ config, onLoggedIn }: { config: AppConfig; onLoggedIn: (use
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             autoComplete="current-password"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             placeholder="密码"
           />
         </label>
@@ -343,8 +358,21 @@ function Admin() {
       setPrefix(data.prefix ?? p);
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
-        setAuth('out');
-        return;
+        // Confirm session really gone before kicking to login (mobile
+        // cookie write/read race right after login caused bounce-back).
+        try {
+          await getMe();
+          const data = await listFiles(p);
+          setEntries([
+            ...(data.folders ?? []).map(folderToEntry),
+            ...(data.files ?? []).map(fileToEntry),
+          ]);
+          setPrefix(data.prefix ?? p);
+          return;
+        } catch {
+          setAuth('out');
+          return;
+        }
       }
       setListError(e instanceof Error ? e.message : '加载失败');
     } finally {
@@ -363,6 +391,7 @@ function Admin() {
   useEffect(() => {
     let alive = true;
     // Parallel bootstrap: one RTT wave instead of config->me->list->stats.
+    warmUploadConnection(); // preconnect R2 endpoint before first upload
     void Promise.allSettled([getConfig(), getMe(), listFiles(''), getStats()]).then(
       ([cfg, me, list, stats]) => {
         if (!alive) return;
@@ -665,6 +694,10 @@ function Admin() {
         onLoggedIn={(name) => {
           setUsername(name);
           setAuth('in');
+          // Bootstrap ran pre-login (401s): reload list+stats now that the
+          // session cookie exists, else first login shows empty/loading.
+          void loadList('');
+          void loadStats();
         }}
       />
     );

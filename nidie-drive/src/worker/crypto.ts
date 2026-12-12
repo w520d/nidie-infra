@@ -52,8 +52,11 @@ export async function constantTimeEqual(a: string, b: string): Promise<boolean> 
 
 export interface JwtPayload {
   sub?: string;
-  type: 'admin' | 'share' | 'inbox';
+  type: 'admin' | 'share' | 'inbox' | 'file';
   sid?: string;
+  /** file-token binding: exact R2 key (or zip prefix) + allowed ops */
+  fkey?: string;
+  ops?: string[];
   iat: number;
   exp: number;
 }

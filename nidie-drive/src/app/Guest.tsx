@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import {
   guestDownloadUrl,
+  guestPreviewUrl,
+  guestFilePreviewUrl,
   pickupLookup,
   guestFileUrl,
   guestThumbUrl,
@@ -44,6 +46,26 @@ function GuestThumb({ id, path, name }: { id: string; path: string; name: string
 }
 import { useTheme } from './theme';
 
+/** Inline preview for shared image/audio/video (Range streaming, no download count). */
+function MediaPreview({ name, src }: { name: string; src: string }) {
+  const [failed, setFailed] = useState(false);
+  const kind = fileKind(name);
+  if (failed || (kind !== 'image' && kind !== 'audio' && kind !== 'video')) return null;
+  return (
+    <div className="guest-preview">
+      {kind === 'image' && (
+        <img className="guest-preview-img" src={src} alt={name} onError={() => setFailed(true)} />
+      )}
+      {kind === 'audio' && (
+        <audio className="guest-preview-audio" src={src} controls preload="metadata" onError={() => setFailed(true)} />
+      )}
+      {kind === 'video' && (
+        <video className="guest-preview-video" src={src} controls preload="metadata" playsInline onError={() => setFailed(true)} />
+      )}
+    </div>
+  );
+}
+
 export default function Guest({ id }: { id: string }) {
   const { theme, toggle } = useTheme();
   const [info, setInfo] = useState<GuestInfo | null>(null);
@@ -60,6 +82,7 @@ export default function Guest({ id }: { id: string }) {
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [previewKey, setPreviewKey] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -233,7 +256,8 @@ export default function Guest({ id }: { id: string }) {
               </div>
             ) : !info.isFolder ? (
               <>
-              <a className="btn btn-primary btn-block guest-download" href={guestDownloadUrl(id)}>
+              <MediaPreview name={info.name} src={guestPreviewUrl(id)} />
+              <a className="btn btn-primary btn-block guest-download" href={guestDownloadUrl(id)} download={info.name}>
                 <Download size={18} /> 下载文件
               </a>
               {(info.size ?? 0) > 50 * 1024 * 1024 && (
@@ -245,7 +269,7 @@ export default function Guest({ id }: { id: string }) {
               </>
             ) : (
               <div className="guest-browser">
-                <a className="btn btn-primary btn-block guest-download" href={guestZipUrl(id, prefix)}>
+                <a className="btn btn-primary btn-block guest-download" href={guestZipUrl(id, prefix)} download>
                   <Download size={18} /> 全部下载（ZIP 打包）
                 </a>
                 <nav className="breadcrumbs" aria-label="路径">
@@ -292,14 +316,27 @@ export default function Guest({ id }: { id: string }) {
                           {f.name}
                           <small className="muted"> {formatBytes(f.size)}</small>
                         </span>
+                        {['image', 'audio', 'video'].includes(fileKind(f.name)) && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setPreviewKey(previewKey === f.key ? null : f.key)}
+                          >
+                            {previewKey === f.key ? '收起' : '预览'}
+                          </button>
+                        )}
                         <a
                           className="btn btn-ghost btn-sm"
                           href={guestFileUrl(id, f.key)}
+                          download={f.name}
                           aria-label={`下载 ${f.name}`}
                         >
                           <Download size={16} /> 下载
                         </a>
                       </div>
+                      {previewKey === f.key && (
+                        <MediaPreview name={f.name} src={guestFilePreviewUrl(id, f.key)} />
+                      )}
                     </li>
                   ))}
                 </ul>

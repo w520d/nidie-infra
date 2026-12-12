@@ -16,7 +16,19 @@ export class HttpError extends Error {
 }
 
 export function errorJson(status: number, message: string): Response {
-  return Response.json({ error: message }, { status });
+  // Errors bypass the global header middleware when thrown, so seal here:
+  // nosniff + sandbox + no-store on every JSON error (2026-12-11).
+  return Response.json(
+    { error: message },
+    {
+      status,
+      headers: {
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': 'sandbox',
+        'Cache-Control': 'private, no-store',
+      },
+    },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -379,7 +391,7 @@ export async function setStats(db: D1Database, usedBytes: number, fileCount: num
 // ---------------------------------------------------------------------------
 
 export const LOGIN_WINDOW_MS = 10 * 60 * 1000;
-export const LOGIN_MAX_FAILURES = 5;
+export const LOGIN_MAX_FAILURES = 10;
 
 export async function recentFailures(db: D1Database, key: string): Promise<number> {
   const row = await db

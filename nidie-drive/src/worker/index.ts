@@ -24,6 +24,35 @@ app.use('*', async (c, next) => {
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('Referrer-Policy', 'same-origin');
   c.header('X-Frame-Options', 'SAMEORIGIN');
+  c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  c.header('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  const p = new URL(c.req.url).pathname;
+  // SPA shell routes (share / pickup / drop pages) are HTML too: they must
+  // get inline + CSP, never be treated as a downloadable data packet.
+  if (
+    p === '/' || p.endsWith('.html') ||
+    /^\/s\/[^/]+\/?$/.test(p) || /^\/s\/code\/\d{6}\/?$/.test(p) ||
+    /^\/drop\/[^/]+\/?$/.test(p)
+  ) {
+    c.header('Content-Disposition', 'inline');
+    // Tightened 2026-12-11 security seal: no blanket https: sources.
+    // Only Turnstile (script/frame/connect) and R2 presigned direct
+    // upload/download (connect) leave this origin; previews/thumbs are
+    // same-origin, blob: covers local file previews/downloads.
+    c.header('Content-Security-Policy', "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://challenges.cloudflare.com https://*.r2.cloudflarestorage.com; font-src 'self' data:; worker-src 'self'; manifest-src 'self'; frame-src https://challenges.cloudflare.com; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'");
+  } else if (
+    p.startsWith('/api/') || p.startsWith('/dav') ||
+    /^\/s\/[^/]+\/.+/.test(p) || /^\/drop\/[^/]+\/.+/.test(p)
+  ) {
+    // API / file / share / WebDAV payloads are never documents on this
+    // origin: sandbox neutralizes stored-XSS if a browser is tricked
+    // into rendering one (serveObject already sets this; this seals
+    // JSON errors, ZIP, thumbnails and DAV XML too). /sw.js and hashed
+    // assets are excluded: a sandbox CSP on the SW script would be
+    // adopted as the worker's own policy and break it.
+    c.header('Content-Security-Policy', 'sandbox');
+    if (!c.res.headers.has('Cache-Control')) c.header('Cache-Control', 'private, no-store');
+  }
 });
 
 // CSRF guard: cookie-authenticated state-changing requests must be same-origin.
@@ -47,7 +76,35 @@ app.use('*', async (c, next) => {
 });
 
 app.onError((err, c) => {
-  if (err instanceof HttpError) return errorJson(err.status, err.message);
+  if (err instanceof HttpError) {
+    // A browser navigating to a share download that fails (expired /
+    // password / count exhausted) must see a readable page, not download
+    // a 0.x KB JSON "data packet" named after the endpoint.
+    const p = new URL(c.req.url).pathname;
+    const accept = c.req.header('accept') ?? '';
+    if (/^\/s\/[^/]+\/(download|file|zip)$/.test(p) && accept.includes('text/html')) {
+      const msg = err.message.replace(/[<>&"]/g, (ch) =>
+        ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[ch] as string);
+      const sharePath = p.replace(/\/(download|file|zip)$/, '');
+      return new Response(
+        `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">` +
+        `<meta name="viewport" content="width=device-width, initial-scale=1">` +
+        `<title>下载不可用</title></head><body style="font-family:sans-serif;padding:2rem">` +
+        `<h1>下载不可用</h1><p>${msg}</p><p><a href="${sharePath}">返回分享页</a></p></body></html>`,
+        {
+          status: err.status,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Disposition': 'inline',
+            'Cache-Control': 'private, no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          },
+        },
+      );
+    }
+    return errorJson(err.status, err.message);
+  }
   console.error('unhandled error', err);
   return errorJson(500, '服务器内部错误');
 });
@@ -97,7 +154,7 @@ app.get('/manifest.webmanifest', () =>
 );
 
 const SERVICE_WORKER = `
-const CACHE = 'nidie-drive-v3';
+const CACHE = 'nidie-drive-v16';
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.add('/')).then(() => self.skipWaiting()));
 });
@@ -137,17 +194,22 @@ self.addEventListener('fetch', (event) => {
   }
   if (event.request.method !== 'GET') return;
   // API and share endpoints are always network-only (never cached).
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/dav/') || /^\\/s\\/[^/]+\\/(download|file|list|info)$/.test(url.pathname)) return;
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/dav/') || /^\\/s\\/[^/]+\\/.+/.test(url.pathname) || /^\\/drop\\/[^/]+\\/.+/.test(url.pathname)) return;
   if (event.request.mode === 'navigate') {
-    // V2.1 app-shell cache-first: instant open, refresh shell in background.
+    // Network-first (v4): a poisoned cache-first shell (octet-stream, 2026-12-11)
+    // made the browser download '/' forever. Only cache/serve text/html shells.
     event.respondWith((async () => {
       const cache = await caches.open(CACHE);
-      const cached = await cache.match('/');
-      const network = fetch(event.request).then((res) => {
-        if (res.ok) cache.put('/', res.clone());
+      try {
+        const res = await fetch(event.request);
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('text/html')) cache.put('/', res.clone());
         return res;
-      }).catch(() => cached);
-      return cached || network;
+      } catch (e) {
+        const cached = await cache.match('/');
+        if (cached && (cached.headers.get('content-type') || '').includes('text/html')) return cached;
+        throw e;
+      }
     })());
     return;
   }
@@ -156,7 +218,8 @@ self.addEventListener('fetch', (event) => {
     const cache = await caches.open(CACHE);
     const cached = await cache.match(event.request);
     const network = fetch(event.request).then((res) => {
-      if (res.ok) cache.put(event.request, res.clone());
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && !ct.includes('octet-stream')) cache.put(event.request, res.clone());
       return res;
     }).catch(() => cached);
     return cached || network;
@@ -170,7 +233,7 @@ app.get(
     new Response(SERVICE_WORKER, {
       headers: {
         'Content-Type': 'application/javascript; charset=utf-8',
-        'Cache-Control': 'no-cache',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
         'Service-Worker-Allowed': '/',
       },
     }),
@@ -216,16 +279,37 @@ app.get('*', async (c) => {
       '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
       '.webmanifest': 'application/manifest+json; charset=utf-8', '.svg': 'image/svg+xml',
       '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.woff2': 'font/woff2',
+      '.txt': 'text/plain; charset=utf-8',
     };
-    const ext = p === '/' ? '.html' : p.slice(p.lastIndexOf('.'));
+    // Extension from the last path segment only. SPA routes (/s/:id share
+    // page, /s/code/:code, /drop/:slug) have no extension: ASSETS answers
+    // them with the HTML shell, but the stored asset MIME is
+    // application/octet-stream, so browsers downloaded the 0.8 KB shell
+    // as a "data packet" instead of opening the share page (2026-12-11).
+    const lastSegment = p.slice(p.lastIndexOf('/') + 1);
+    const dot = lastSegment.lastIndexOf('.');
+    const ext = p === '/' ? '.html' : dot > 0 ? lastSegment.slice(dot).toLowerCase() : '';
+    const isShell = !p.startsWith('/assets/') && !mime[ext];
     if (mime[ext]) headers.set('Content-Type', mime[ext]);
+    else if (isShell) headers.set('Content-Type', 'text/html; charset=utf-8');
     headers.delete('Content-Disposition');
     if (p.startsWith('/assets/')) headers.set('Cache-Control', 'public, max-age=31536000, immutable');
-    else if (p === '/' || p.endsWith('.html') || p === '/manifest.webmanifest' || p === '/sw.js')
+    else if (isShell || p === '/' || p.endsWith('.html') || p === '/manifest.webmanifest' || p === '/sw.js')
       headers.set('Cache-Control', 'no-cache, must-revalidate');
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
   };
-  if (assetRes.status !== 404) return withCache(assetRes, path);
+  if (assetRes.status !== 404) {
+    // SPA fallback may return the HTML shell with 200 for a missing chunk.
+    if (path.startsWith('/assets/')) {
+      const peek = (await assetRes.clone().text()).slice(0, 64).trimStart().toLowerCase();
+      if (peek.startsWith('<!doctype') || peek.startsWith('<html')) return errorJson(404, '未找到');
+    }
+    return withCache(assetRes, path);
+  }
+  // Never serve the HTML shell for a missing hashed asset: a stale cached
+  // index referencing a deleted chunk would get HTML-as-JS, the app would
+  // never boot, and the login form would native-submit/reload forever.
+  if (path.startsWith('/assets/')) return errorJson(404, '未找到');
   // SPA route (e.g. /s/:id share page): serve the app shell.
   return withCache(await c.env.ASSETS.fetch(new Request(new URL('/', url), c.req.raw)), '/');
 });

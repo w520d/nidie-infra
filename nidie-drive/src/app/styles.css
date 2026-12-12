@@ -1224,3 +1224,9 @@ input[type='checkbox'] {
 .drop-zone-active { border-color: var(--accent, #2563eb); background: rgba(37, 99, 235, 0.06); }
 .drop-list { margin-top: 12px; }
 .drop-ok { color: #16a34a; flex: none; }
+
+.guest-preview { margin: 4px 0 14px; }
+.guest-preview-img { display: block; max-width: 100%; max-height: 65dvh; margin: 0 auto; border-radius: 10px; }
+.guest-preview-audio { width: 100%; }
+.guest-preview-video { display: block; width: 100%; max-height: 65dvh; border-radius: 10px; background: #000; }
+.guest-list .guest-preview { padding: 8px 4px 12px; }

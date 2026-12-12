@@ -92,7 +92,13 @@ function withCors(response: Response, origin: string | null): Response {
 function davResponse(status: number, body: string | null, headers: Record<string, string> = {}): Response {
   return new Response(body, {
     status,
-    headers: { DAV: '1', Allow: ALLOW, ...headers },
+    headers: {
+      DAV: '1', Allow: ALLOW,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': 'sandbox',
+      'Cache-Control': 'private, no-store',
+      ...headers,
+    },
   });
 }
 
