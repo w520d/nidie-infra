@@ -50,6 +50,8 @@ ACCOUNT_STATE = os.path.join(BASE, "account_state.json")
 load_dotenv(os.path.join(BASE, ".env"))
 SUB = os.getenv("WEIBO_SUB", "")
 SUBP = os.getenv("WEIBO_SUBP", "")
+# PC版完整Cookie集可被移动API接受(2026-12-12实测ok=1); 仅SUB/SUBP会被302
+COOKIE_HDR = os.getenv("WEIBO_COOKIE", "") or ("SUB=" + SUB + "; SUBP=" + SUBP)
 
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 14_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0.3 Mobile/15E148 Safari/604.1"
 API = "https://m.weibo.cn/api/container/getIndex"
@@ -250,7 +252,7 @@ def _search(keyword, page):
     params = {"containerid": "100103type=1&q=" + keyword,
               "page_type": "searchall", "page": page}
     headers = {"User-Agent": UA, "Referer": "https://m.weibo.cn/",
-               "Cookie": "SUB=" + SUB + "; SUBP=" + SUBP}
+               "Cookie": COOKIE_HDR}
     r = requests.get(API, params=params, headers=headers, timeout=15, allow_redirects=False)
     if r.status_code in (302, 432):
         return None, "LOGIN_EXPIRED"
@@ -274,7 +276,7 @@ def _user_timeline(uid, page=1):
     """抓某博主的主页时间线（containerid=107603<uid>）。返回 (posts, status)。"""
     params = {"containerid": "107603" + str(uid), "page": page}
     headers = {"User-Agent": UA, "Referer": "https://m.weibo.cn/",
-               "Cookie": "SUB=" + SUB + "; SUBP=" + SUBP}
+               "Cookie": COOKIE_HDR}
     r = requests.get(API, params=params, headers=headers, timeout=15, allow_redirects=False)
     if r.status_code in (302, 432):
         return None, "LOGIN_EXPIRED"

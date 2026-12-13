@@ -28,6 +28,8 @@
  *      MIAMI_UUID (plain_text binding) — the Nodaroo Miami node's UUID.
  */
 
+import { connect } from 'cloudflare:sockets';
+
 const REGIONS = {
   tokyo: { upstream: 'https://vercel-vless-tokyo-ruby.vercel.app/api/vless', name: 'Vercel-Tokyo' },
   sg: { upstream: 'https://vercel-vless-singapore.vercel.app/api/vless', name: 'Vercel-Singapore' },
@@ -55,6 +57,7 @@ function clashYaml(nodes, opts) {
   const cfip = validCfip(opts.cfip) ? opts.cfip : null;
   const lines = ['port: 7890', 'socks-port: 7891', 'allow-lan: false', 'mode: rule', 'log-level: info', 'proxies:'];
   for (const n of nodes) {
+    if (n.rawLines) { n.rawLines.forEach(l => lines.push(l)); continue; }
     const sni = n.sni || n.host;
     lines.push('  - name: ' + JSON.stringify(n.name));
     lines.push('    type: ' + (n.type || 'vless'));
@@ -92,6 +95,8 @@ function clashYaml(nodes, opts) {
       lines.push('    proxies:');
       members.forEach(m => lines.push('      - ' + JSON.stringify(m)));
     };
+    const jpHome = names.filter(n => n.startsWith('🇯🇵JP家宽'));
+    grp('🇯🇵 日本家宽', 'url-test', jpHome, ['url: http://www.gstatic.com/generate_204', 'interval: 180', 'tolerance: 50', 'lazy: false']);
     grp('⚡ 自动优选', 'url-test', auto, ['url: http://www.gstatic.com/generate_204', 'interval: 300', 'tolerance: 50']);
     grp('🤖 AI专属', 'select', ai);
     grp('🛡️ 故障转移', 'fallback', fb, ['url: http://www.gstatic.com/generate_204', 'interval: 300']);
@@ -99,8 +104,9 @@ function clashYaml(nodes, opts) {
     lines.push('  - name: "PROXY"');
     lines.push('    type: select');
     lines.push('    proxies:');
-    ['⚡ 自动优选', '🤖 AI专属', '🛡️ 故障转移', '🗑️ 临期备用'].forEach(g => {
-      if ((g === '🗑️ 临期备用') === !!temp.length || g !== '🗑️ 临期备用') lines.push('      - ' + JSON.stringify(g));
+    [['🇯🇵 日本家宽', jpHome], ['⚡ 自动优选', auto], ['🤖 AI专属', ai],
+     ['🛡️ 故障转移', fb], ['🗑️ 临期备用', temp]].forEach(([g, members]) => {
+      if (members.length) lines.push('      - ' + JSON.stringify(g));
     });
     names.forEach(m => lines.push('      - ' + JSON.stringify(m)));
   } else {
@@ -162,6 +168,130 @@ async function fetchJiedianNodes(jiedianUuid) {
   } catch {
     const hit = await cache.match(cacheKey);
     if (hit) { try { return await hit.json(); } catch { /* fall through */ } }
+    return [];
+  }
+}
+
+// ---- VPN Gate Japan residential nodes (self-written, 2026-12-13) ----
+// Source: VPN Gate public relay list (volunteer-run, mostly home lines).
+// Pipeline: JP only -> drop datacenter/hosting IPs (ip-api hosting flag +
+// operator/ISP keyword blocklist) -> TCP liveness probe for tcp-proto
+// nodes -> emit mihomo openvpn outbounds (core >= 1.19.25). Client-side
+// url-test group re-checks every 180s and fails over automatically.
+// Result cached 30 min at the edge; stale snapshot served on failure.
+const DC_KEYWORDS = ['amazon', 'google', 'microsoft', 'oracle', 'alibaba', 'tencent',
+  'vultr', 'digitalocean', 'linode', 'hetzner', 'ovh', 'cloud', 'hosting',
+  'datacenter', 'data center', 'server', 'vps', 'university', 'academic',
+  'institute', 'college', 'sakura internet', 'conoha', 'kagoya', 'xserver',
+  'lolipop', 'heteml', 'muumuu', 'onamae', 'gmo', 'dti', 'interlink'];
+
+function ovpnBlock(cfg, tag) {
+  const m = cfg.match(new RegExp('<' + tag + '>([\\s\\S]*?)</' + tag + '>'));
+  return m ? m[1].trim() : '';
+}
+function ovpnField(cfg, key) {
+  const m = cfg.match(new RegExp('^' + key + '\\s+(\\S+)', 'm'));
+  return m ? m[1] : '';
+}
+
+async function tcpAlive(host, port) {
+  try {
+    const sock = connect({ hostname: host, port });
+    const ok = await Promise.race([
+      sock.opened.then(() => true),
+      new Promise(r => setTimeout(() => r(false), 4000)),
+    ]);
+    try { await sock.close(); } catch { /* ignore */ }
+    return ok;
+  } catch { return false; }
+}
+
+async function fetchVpnGateNodes() {
+  const cacheKey = new Request('https://cache.local/vpngate-jp-v1');
+  const cache = caches.default;
+  const hit = await cache.match(cacheKey);
+  if (hit) { try { return await hit.json(); } catch { /* refetch */ } }
+  try {
+    const res = await fetch('https://www.vpngate.net/api/iphone/', {
+      signal: AbortSignal.timeout(15000),
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    if (!res.ok) throw new Error('vpngate ' + res.status);
+    const text = await res.text();
+    const cands = [];
+    for (const line of text.split('\n')) {
+      if (!line || line[0] === '*' || line[0] === '#') continue;
+      const f = line.split(',');
+      if (f.length < 15 || f[6] !== 'JP') continue;
+      const cfgB64 = f[f.length - 1].trim();
+      let cfg = '';
+      try { cfg = atob(cfgB64); } catch { continue; }
+      const proto = (ovpnField(cfg, 'proto') || 'udp').toLowerCase();
+      const remote = cfg.match(/^remote\s+(\S+)\s+(\d+)/m);
+      if (!remote) continue;
+      cands.push({
+        hostName: f[0], ip: f[1], score: +f[2] || 0, ping: +f[3] || 999,
+        speed: +f[4] || 0, sessions: +f[7] || 0, operator: (f[12] || '').trim(),
+        proto, server: remote[1], port: +remote[2], cfg,
+      });
+    }
+    // Quality gate: decent speed, not overloaded, operator not datacenter-y.
+    const filtered = cands.filter(c => {
+      const hay = (c.operator + ' ' + c.hostName).toLowerCase();
+      return c.speed >= 20e6 && c.sessions <= 120
+        && !DC_KEYWORDS.some(k => hay.includes(k));
+    }).sort((a, b) => b.score - a.score).slice(0, 40);
+    if (!filtered.length) throw new Error('no JP candidates');
+    // Datacenter classification via ip-api batch (hosting flag).
+    let hosting = new Map();
+    try {
+      const r = await fetch('http://ip-api.com/batch?fields=status,query,hosting,isp,org,as', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(filtered.map(c => ({ query: c.ip }))),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (r.ok) for (const row of await r.json()) hosting.set(row.query, row);
+    } catch { /* keyword filter already applied */ }
+    const residential = filtered.filter(c => {
+      const info = hosting.get(c.ip);
+      if (!info) return true;
+      if (info.hosting) return false;
+      const hay = ((info.isp || '') + ' ' + (info.org || '') + ' ' + (info.as || '')).toLowerCase();
+      return !DC_KEYWORDS.some(k => hay.includes(k));
+    });
+    // Liveness: TCP-proto nodes probed for real; UDP nodes kept after them
+    // (client url-test is the final arbiter either way).
+    const tcp = residential.filter(c => c.proto === 'tcp').slice(0, 20);
+    const udp = residential.filter(c => c.proto !== 'tcp').slice(0, 10);
+    const probed = await Promise.all(tcp.map(async c => ({ c, ok: await tcpAlive(c.server, c.port) })));
+    const aliveTcp = probed.filter(p => p.ok).map(p => p.c);
+    const chosen = [...aliveTcp, ...udp].slice(0, 12);
+    if (!chosen.length) throw new Error('no alive JP nodes');
+    const nodes = chosen.map((c, i) => {
+      const name = '🇯🇵JP家宽-' + String(i + 1).padStart(2, '0')
+        + ' ' + Math.round(c.speed / 1e6) + 'Mbps ' + c.proto.toUpperCase();
+      const L = ['  - name: ' + JSON.stringify(name), '    type: openvpn',
+        '    server: ' + c.server, '    port: ' + c.port, '    proto: ' + c.proto,
+        '    username: vpn', '    password: vpn', '    udp: true', '    ping: 10'];
+      const cipher = ovpnField(c.cfg, 'cipher');
+      if (cipher) L.push('    cipher: ' + cipher.toUpperCase());
+      const auth = ovpnField(c.cfg, 'auth');
+      if (auth) L.push('    auth: ' + auth.toUpperCase());
+      for (const [tag, key] of [['ca', 'ca'], ['cert', 'cert'], ['key', 'key']]) {
+        const block = ovpnBlock(c.cfg, tag);
+        if (block) {
+          L.push('    ' + key + ': |');
+          block.split('\n').forEach(x => L.push('      ' + x.trim()));
+        }
+      }
+      return { name, rawLines: L };
+    });
+    await cache.put(cacheKey, new Response(JSON.stringify(nodes), {
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=1800' },
+    }));
+    return nodes;
+  } catch {
     return [];
   }
 }
@@ -251,6 +381,10 @@ export default {
           const seen = new Set(nodes.map(n => n.name));
           for (const n of extra) if (!seen.has(n.name)) { nodes.push(n); seen.add(n.name); }
         }
+        if (authed && !wantBase64 && url.searchParams.get('vpngate') !== '0') {
+          const jp = await fetchVpnGateNodes();
+          jp.forEach(n => nodes.push(n));
+        }
         if (wantBase64) {
           const links = nodes.filter(n => n.uuid).map(n => vlessLink(n.uuid, n.server || host, n.wsPath, n.name)).join('\n');
           return base64Response(btoa(links + '\n') + '\n');
@@ -259,6 +393,17 @@ export default {
           groups: authed,
           cfip: url.searchParams.get('cfip') || '',
         }));
+      }
+
+      // VPN Gate Japan residential subscription (token required).
+      if (path.startsWith('/vpngate/api/sub')) {
+        const subToken = (env.SUB_TOKEN || '').trim();
+        const given = path.slice('/vpngate/api/sub'.length).replace(/^\//, '').replace(/\.yaml$/, '')
+          || url.searchParams.get('token');
+        if (!subToken || given !== subToken) return new Response('Not Found', { status: 404 });
+        const jp = await fetchVpnGateNodes();
+        if (!jp.length) return new Response('No JP nodes right now', { status: 503 });
+        return yamlResponse(clashYaml(jp, { groups: true }));
       }
 
       // Jiedian subscription (checked before the WS branch).
