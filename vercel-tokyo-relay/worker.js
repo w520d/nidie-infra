@@ -55,7 +55,17 @@ function vlessLink(uuid, host, wsPath, name) {
 function clashYaml(nodes, opts) {
   opts = opts || {};
   const cfip = validCfip(opts.cfip) ? opts.cfip : null;
-  const lines = ['port: 7890', 'socks-port: 7891', 'allow-lan: false', 'mode: rule', 'log-level: info', 'proxies:'];
+  const lines = ['port: 7890', 'socks-port: 7891', 'allow-lan: false', 'mode: rule', 'log-level: info'];
+  // OpenVPN is an L3 outbound: with fake-ip DNS the client dials
+  // 198.18.x.x inside the tunnel and every connection times out
+  // (verified 2026-12-13). Profiles containing JP home nodes must use
+  // redir-host so real IPs are dialed through the tunnel.
+  if (nodes.some(n => n.name.startsWith('🇯🇵JP家宽'))) {
+    lines.push('dns:', '  enable: true', '  enhanced-mode: redir-host',
+      '  nameserver:', '    - https://dns.alidns.com/dns-query', '    - 223.5.5.5',
+      '  fallback:', '    - https://dns.google/dns-query', '    - 8.8.8.8');
+  }
+  lines.push('proxies:');
   for (const n of nodes) {
     if (n.rawLines) { n.rawLines.forEach(l => lines.push(l)); continue; }
     const sni = n.sni || n.host;
@@ -96,7 +106,18 @@ function clashYaml(nodes, opts) {
       members.forEach(m => lines.push('      - ' + JSON.stringify(m)));
     };
     const jpHome = names.filter(n => n.startsWith('🇯🇵JP家宽'));
-    grp('🇯🇵 日本家宽', 'url-test', jpHome, ['url: http://www.gstatic.com/generate_204', 'interval: 180', 'tolerance: 50', 'lazy: false']);
+    // OpenVPN handshake + tunnel dial regularly exceeds the default 5s
+    // url-test timeout; give JP home nodes 15s or they all show red.
+    // Chain mode (?vpngate=chain, 2026-12-13): mainland direct OpenVPN
+    // handshakes time out, so TCP JP nodes dial THROUGH existing nodes
+    // via dialer-proxy -> relay url-test group. UDP JP nodes cannot
+    // chain over WS outbounds and are dropped in chain mode.
+    const jpGroup = opts.chain ? '🇯🇵 日本家宽链式' : '🇯🇵 日本家宽';
+    grp(jpGroup, 'url-test', jpHome, ['url: http://www.gstatic.com/generate_204', 'interval: 300', 'tolerance: 50', 'lazy: false', 'timeout: 20000']);
+    if (opts.chain) {
+      const relay = pick('Vercel-Tokyo', 'Jiedian-HK-vless', 'Jiedian-HK-trojan', 'Vercel-Singapore', 'Jiedian-JP-vless', 'Jiedian');
+      grp('🔗 中转节点', 'url-test', relay, ['url: http://www.gstatic.com/generate_204', 'interval: 300', 'tolerance: 50', 'timeout: 5000']);
+    }
     grp('⚡ 自动优选', 'url-test', auto, ['url: http://www.gstatic.com/generate_204', 'interval: 300', 'tolerance: 50']);
     grp('🤖 AI专属', 'select', ai);
     grp('🛡️ 故障转移', 'fallback', fb, ['url: http://www.gstatic.com/generate_204', 'interval: 300']);
@@ -104,7 +125,7 @@ function clashYaml(nodes, opts) {
     lines.push('  - name: "PROXY"');
     lines.push('    type: select');
     lines.push('    proxies:');
-    [['🇯🇵 日本家宽', jpHome], ['⚡ 自动优选', auto], ['🤖 AI专属', ai],
+    [['🇯🇵 日本家宽链式', opts.chain ? jpHome : []], ['🇯🇵 日本家宽', opts.chain ? [] : jpHome], ['⚡ 自动优选', auto], ['🤖 AI专属', ai],
      ['🛡️ 故障转移', fb], ['🗑️ 临期备用', temp]].forEach(([g, members]) => {
       if (members.length) lines.push('      - ' + JSON.stringify(g));
     });
@@ -145,39 +166,100 @@ function parseNodeLink(link) {
   } catch { return null; }
 }
 
-// Fetch jiedian's own subscription natively (no third-party converter),
-// 5s timeout, 30-min edge-cache snapshot fallback on upstream failure.
-async function fetchJiedianNodes(jiedianUuid) {
-  const cacheKey = new Request('https://cache.local/jiedian-sub-v1');
-  const cache = caches.default;
+// ---- Stale-while-revalidate edge cache (2026-12-13 timeout fix) ----
+// caches.default is per-colo and the old 30-min max-age meant every
+// expiry (and every cold colo) paid the full synchronous rebuild:
+// VPN Gate list + ip-api + TCP probes measured 22-23s, jiedian 4s.
+// Clash gives up long before that ("context deadline exceeded").
+// Now snapshots live 24h with an embedded timestamp: fresh (<30 min)
+// served as-is, stale served IMMEDIATELY while a background refresh
+// (ctx.waitUntil) rebuilds. Only a never-warmed colo pays cold cost,
+// and prewarming (scheduled tick + ordinary combined-sub requests)
+// makes that rare. Old-format entries (bare array) parse as stale.
+const CACHE_FRESH_MS = 30 * 60 * 1000;
+// Snapshots live in KV (env.SUB_CACHE, namespace relay-sub-cache) so
+// they are GLOBAL: a snapshot built in any colo serves every colo.
+// caches.default alone was per-colo, and anycast spread imports over
+// cold colos that each paid the 22s rebuild. Edge cache stays as a
+// fallback if the KV binding is ever missing.
+async function readSnapshot(env, kvKey, cacheKey) {
   try {
-    const res = await fetch('https://jiedian.allone.de5.net/' + jiedianUuid, {
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) throw new Error('upstream ' + res.status);
-    const text = await res.text();
-    let decoded = text;
-    try { decoded = atob(text.replace(/\s/g, '')); } catch { /* already plain */ }
-    const nodes = decoded.split('\n').map(parseNodeLink).filter(Boolean);
-    if (!nodes.length) throw new Error('no nodes parsed');
-    const snap = new Response(JSON.stringify(nodes), {
-      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=1800' },
-    });
-    await cache.put(cacheKey, snap);
-    return nodes;
-  } catch {
-    const hit = await cache.match(cacheKey);
-    if (hit) { try { return await hit.json(); } catch { /* fall through */ } }
-    return [];
+    if (env && env.SUB_CACHE) {
+      const data = await env.SUB_CACHE.get(kvKey, { type: 'json', cacheTtl: 60 });
+      if (data && Array.isArray(data.nodes)) return data;
+      if (Array.isArray(data)) return { ts: 0, nodes: data };
+    }
+  } catch { /* fall through to edge */ }
+  try {
+    const hit = await caches.default.match(cacheKey);
+    if (!hit) return null;
+    const data = await hit.json();
+    if (Array.isArray(data)) return { ts: 0, nodes: data };
+    if (data && Array.isArray(data.nodes)) return data;
+  } catch { /* treat as miss */ }
+  return null;
+}
+async function writeSnapshot(env, kvKey, cacheKey, nodes) {
+  const payload = JSON.stringify({ ts: Date.now(), nodes });
+  try {
+    if (env && env.SUB_CACHE) {
+      await env.SUB_CACHE.put(kvKey, payload, { expirationTtl: 86400 });
+    }
+  } catch { /* best-effort */ }
+  try {
+    await caches.default.put(cacheKey, new Response(payload,
+      { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=86400' } }));
+  } catch { /* best-effort */ }
+}
+function background(ctx, promise) {
+  const p = Promise.resolve(promise).catch(() => null);
+  if (ctx && ctx.waitUntil) ctx.waitUntil(p);
+  return p;
+}
+
+// Fetch jiedian's own subscription natively (no third-party converter).
+// Cache-first SWR; cold fetch bounded at 3s.
+const JIEDIAN_CACHE_KEY = new Request('https://cache.local/jiedian-sub-v1');
+let jiedianRefresh = null;
+function refreshJiedianNodes(jiedianUuid, env) {
+  if (jiedianRefresh) return jiedianRefresh;
+  jiedianRefresh = (async () => {
+    try {
+      const res = await fetch('https://jiedian.allone.de5.net/' + jiedianUuid, {
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) throw new Error('upstream ' + res.status);
+      const text = await res.text();
+      let decoded = text;
+      try { decoded = atob(text.replace(/\s/g, '')); } catch { /* already plain */ }
+      const nodes = decoded.split('\n').map(parseNodeLink).filter(Boolean);
+      if (!nodes.length) throw new Error('no nodes parsed');
+      await writeSnapshot(env, 'jiedian-sub-v1', JIEDIAN_CACHE_KEY, nodes);
+      return nodes;
+    } catch { return null; } finally { jiedianRefresh = null; }
+  })();
+  return jiedianRefresh;
+}
+async function fetchJiedianNodes(jiedianUuid, ctx, env) {
+  const snap = await readSnapshot(env, 'jiedian-sub-v1', JIEDIAN_CACHE_KEY);
+  if (snap && snap.nodes.length) {
+    if (Date.now() - snap.ts > CACHE_FRESH_MS) background(ctx, refreshJiedianNodes(jiedianUuid, env));
+    return snap.nodes;
   }
+  return (await refreshJiedianNodes(jiedianUuid, env)) || [];
 }
 
 // ---- VPN Gate Japan residential nodes (self-written, 2026-12-13) ----
 // Source: VPN Gate public relay list (volunteer-run, mostly home lines).
 // Pipeline: JP only -> drop datacenter/hosting IPs (ip-api hosting flag +
 // operator/ISP keyword blocklist) -> TCP liveness probe for tcp-proto
-// nodes -> emit mihomo openvpn outbounds (core >= 1.19.25). Client-side
-// url-test group re-checks every 180s and fails over automatically.
+// nodes -> emit mihomo openvpn outbounds. VPN Gate data cipher is
+// AES-128-CBC/SHA1 (SoftEther clone); mihomo <= 1.19.25 only supports
+// AES-GCM and REJECTS THE WHOLE PROFILE on import ("unsupported openvpn
+// cipher AES-128-CBC"), so these nodes must never be in the default
+// combined subscription. They are opt-in only (?vpngate=1 or the
+// dedicated /vpngate/ entry) and need core >= 1.19.26 (CBC support),
+// ideally >= 1.19.34. Client-side url-test re-checks every 180s.
 // Result cached 30 min at the edge; stale snapshot served on failure.
 const DC_KEYWORDS = ['amazon', 'google', 'microsoft', 'oracle', 'alibaba', 'tencent',
   'vultr', 'digitalocean', 'linode', 'hetzner', 'ovh', 'cloud', 'hosting',
@@ -198,22 +280,48 @@ async function tcpAlive(host, port) {
   try {
     const sock = connect({ hostname: host, port });
     const ok = await Promise.race([
-      sock.opened.then(() => true),
-      new Promise(r => setTimeout(() => r(false), 4000)),
+      sock.opened.then(() => true).catch(() => false),
+      new Promise(r => setTimeout(() => r(false), 2000)),
     ]);
-    try { await sock.close(); } catch { /* ignore */ }
+    try { sock.close().catch(() => {}); } catch { /* ignore */ } // never await: close() can hang on a pending connect
     return ok;
   } catch { return false; }
 }
 
-async function fetchVpnGateNodes() {
-  const cacheKey = new Request('https://cache.local/vpngate-jp-v1');
-  const cache = caches.default;
-  const hit = await cache.match(cacheKey);
-  if (hit) { try { return await hit.json(); } catch { /* refetch */ } }
+const VPNGATE_CACHE_KEY = new Request('https://cache.local/vpngate-jp-v3');
+let vpnGateRefresh = null;
+function refreshVpnGateNodes(env) {
+  if (vpnGateRefresh) return vpnGateRefresh;
+  vpnGateRefresh = buildVpnGateNodes(env).finally(() => { vpnGateRefresh = null; });
+  return vpnGateRefresh;
+}
+// Cache-first SWR. opts.deadlineMs (combined sub): on a cold colo,
+// don't hold the whole import hostage -- return [] after the deadline
+// while the refresh finishes in the background and populates cache,
+// so the client's next refresh includes the JP nodes.
+async function fetchVpnGateNodes(ctx, opts, env) {
+  const snap = await readSnapshot(env, 'vpngate-jp-v3', VPNGATE_CACHE_KEY);
+  if (snap && snap.nodes.length) {
+    if (Date.now() - snap.ts > CACHE_FRESH_MS) background(ctx, refreshVpnGateNodes(env));
+    return snap.nodes;
+  }
+  const refresh = refreshVpnGateNodes(env);
+  const deadlineMs = opts && opts.deadlineMs;
+  if (deadlineMs) {
+    const raced = await Promise.race([
+      refresh,
+      new Promise(r => setTimeout(() => r('__deadline__'), deadlineMs)),
+    ]);
+    if (raced === '__deadline__') { background(ctx, refresh); return []; }
+    return raced || [];
+  }
+  return (await refresh) || [];
+}
+
+async function buildVpnGateNodes(env) {
   try {
     const res = await fetch('https://www.vpngate.net/api/iphone/', {
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(10000),
       headers: { 'User-Agent': 'Mozilla/5.0' },
     });
     if (!res.ok) throw new Error('vpngate ' + res.status);
@@ -242,42 +350,63 @@ async function fetchVpnGateNodes() {
         && !DC_KEYWORDS.some(k => hay.includes(k));
     }).sort((a, b) => b.score - a.score).slice(0, 40);
     if (!filtered.length) throw new Error('no JP candidates');
-    // Datacenter classification via ip-api batch (hosting flag).
-    let hosting = new Map();
-    try {
-      const r = await fetch('http://ip-api.com/batch?fields=status,query,hosting,isp,org,as', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(filtered.map(c => ({ query: c.ip }))),
-        signal: AbortSignal.timeout(8000),
-      });
-      if (r.ok) for (const row of await r.json()) hosting.set(row.query, row);
-    } catch { /* keyword filter already applied */ }
-    const residential = filtered.filter(c => {
+    // Datacenter classification (ip-api hosting flag) and TCP liveness
+    // probes run CONCURRENTLY (they used to serialize: 8s + 4s).
+    // Liveness: TCP-proto nodes probed for real. UDP nodes go FIRST:
+    // 2026-12-13 production test, mihomo 1.19.35 vs 12 TCP-proto JP
+    // nodes all failed handshake (AUTH_FAILED / timeout) while the
+    // servers answered; UDP is OpenVPN's native mode for SoftEther
+    // clones, so prefer it and keep probed TCP as filler. Client
+    // url-test is the final arbiter either way.
+    const tcpCands = filtered.filter(c => c.proto === 'tcp').slice(0, 12);
+    const [hosting, probed] = await Promise.all([
+      (async () => {
+        const map = new Map();
+        try {
+          const r = await fetch('http://ip-api.com/batch?fields=status,query,hosting,isp,org,as', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(filtered.map(c => ({ query: c.ip }))),
+            signal: AbortSignal.timeout(3000),
+          });
+          if (r.ok) for (const row of await r.json()) map.set(row.query, row);
+        } catch { /* keyword filter already applied */ }
+        return map;
+      })(),
+      Promise.all(tcpCands.map(async c => ({ c, ok: await tcpAlive(c.server, c.port) }))),
+    ]);
+    const isResidential = c => {
       const info = hosting.get(c.ip);
       if (!info) return true;
       if (info.hosting) return false;
       const hay = ((info.isp || '') + ' ' + (info.org || '') + ' ' + (info.as || '')).toLowerCase();
       return !DC_KEYWORDS.some(k => hay.includes(k));
-    });
-    // Liveness: TCP-proto nodes probed for real; UDP nodes kept after them
-    // (client url-test is the final arbiter either way).
-    const tcp = residential.filter(c => c.proto === 'tcp').slice(0, 20);
-    const udp = residential.filter(c => c.proto !== 'tcp').slice(0, 10);
-    const probed = await Promise.all(tcp.map(async c => ({ c, ok: await tcpAlive(c.server, c.port) })));
-    const aliveTcp = probed.filter(p => p.ok).map(p => p.c);
-    const chosen = [...aliveTcp, ...udp].slice(0, 12);
+    };
+    const udp = filtered.filter(c => c.proto !== 'tcp' && isResidential(c)).slice(0, 12);
+    const aliveTcp = probed.filter(p => p.ok && isResidential(p.c)).map(p => p.c);
+    const chosen = [...udp, ...aliveTcp].slice(0, 12);
     if (!chosen.length) throw new Error('no alive JP nodes');
     const nodes = chosen.map((c, i) => {
       const name = '🇯🇵JP家宽-' + String(i + 1).padStart(2, '0')
         + ' ' + Math.round(c.speed / 1e6) + 'Mbps ' + c.proto.toUpperCase();
       const L = ['  - name: ' + JSON.stringify(name), '    type: openvpn',
         '    server: ' + c.server, '    port: ' + c.port, '    proto: ' + c.proto,
-        '    username: vpn', '    password: vpn', '    udp: true', '    ping: 10'];
+        '    username: vpn', '    password: vpn', '    udp: true', '    ping: 10',
+        '    handshake-timeout: 30'];
       const cipher = ovpnField(c.cfg, 'cipher');
-      if (cipher) L.push('    cipher: ' + cipher.toUpperCase());
+      if (cipher) {
+        L.push('    cipher: ' + cipher.toUpperCase());
+        // Negotiate exactly the server's cipher; offering GCM first made
+        // SoftEther clones answer AUTH_FAILED in production tests.
+        L.push('    data-ciphers: [' + cipher.toUpperCase() + ']');
+        L.push('    data-ciphers-fallback: ' + cipher.toUpperCase());
+      }
       const auth = ovpnField(c.cfg, 'auth');
       if (auth) L.push('    auth: ' + auth.toUpperCase());
+      const compLzo = ovpnField(c.cfg, 'comp-lzo').toLowerCase();
+      if (['yes', 'no', 'adaptive'].includes(compLzo)) {
+        L.push('    comp-lzo: ' + JSON.stringify(compLzo));
+      }
       for (const [tag, key] of [['ca', 'ca'], ['cert', 'cert'], ['key', 'key']]) {
         const block = ovpnBlock(c.cfg, tag);
         if (block) {
@@ -285,15 +414,42 @@ async function fetchVpnGateNodes() {
           block.split('\n').forEach(x => L.push('      ' + x.trim()));
         }
       }
+      // Older mihomo cores declare tls-crypt without omitempty, so a
+      // missing field fails the whole profile ("has unset fields:
+      // tls-crypt"). Always emit it: real key if the .ovpn has one,
+      // empty string otherwise (VPN Gate servers don't use tls-crypt).
+      const tlsCrypt = ovpnBlock(c.cfg, 'tls-crypt');
+      if (tlsCrypt) {
+        L.push('    tls-crypt: |');
+        tlsCrypt.split('\n').forEach(x => L.push('      ' + x.trim()));
+      } else {
+        L.push('    tls-crypt: ""');
+      }
       return { name, rawLines: L };
     });
-    await cache.put(cacheKey, new Response(JSON.stringify(nodes), {
-      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=1800' },
-    }));
+    await writeSnapshot(env, 'vpngate-jp-v3', VPNGATE_CACHE_KEY, nodes);
     return nodes;
   } catch {
-    return [];
+    return null; // keep any stale snapshot; caller decides
   }
+}
+
+// Transform JP OpenVPN nodes into chained nodes: TCP only (UDP cannot
+// ride WS dialer proxies), dialer-proxy points at the relay group.
+function chainifyJp(jp) {
+  return jp.filter(n => n.rawLines && n.rawLines.some(l => l.trim() === 'proto: tcp'))
+    .map(n => {
+      const name = n.name.replace('JP家宽', 'JP家宽链式');
+      const rawLines = [];
+      for (const l of n.rawLines) {
+        if (l.includes('- name:')) {
+          rawLines.push('  - name: ' + JSON.stringify(name));
+          rawLines.push('    dialer-proxy: "🔗 中转节点"');
+        } else if (l.trim() === 'udp: true') rawLines.push('    udp: false');
+        else rawLines.push(l);
+      }
+      return { name, rawLines };
+    });
 }
 
 function relayWs(request, upstream) {
@@ -324,7 +480,7 @@ function homePage() {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const host = url.hostname;
     const uuid = (env.UUID || '').trim().toLowerCase();
@@ -376,14 +532,27 @@ export default {
         }
         if (jiedianUuid) nodes.push({ name: 'Jiedian', host, wsPath: '/jiedian/?ed=2560', uuid: jiedianUuid, cfFronted: true });
         if (miamiUuid && miamiAlive()) nodes.push({ name: 'Nodaroo-Miami', host, wsPath: '/miami', uuid: miamiUuid, cfFronted: true });
-        if (authed && jiedianUuid && !wantBase64) {
-          const extra = await fetchJiedianNodes(jiedianUuid);
+        // VPN Gate OpenVPN nodes are OPT-IN (?vpngate=1): their
+        // AES-128-CBC cipher makes mihomo <= 1.19.25 reject the entire
+        // profile on import, which broke the user's whole subscription
+        // on 2026-12-13. Default combined sub stays old-core safe;
+        // new-core users add ?vpngate=1 or use /vpngate/api/sub/<token>.
+        const wantChain = authed && !wantBase64 && url.searchParams.get('vpngate') === 'chain';
+        const wantVpnGate = authed && !wantBase64 && (url.searchParams.get('vpngate') === '1' || wantChain);
+        if (authed && !wantBase64) {
+          // Jiedian aggregation + JP home nodes in PARALLEL (they used
+          // to serialize). JP gets an 8s deadline on cold colos: base
+          // nodes still import, JP lands in cache for the next refresh.
+          const [extra, jp] = await Promise.all([
+            jiedianUuid ? fetchJiedianNodes(jiedianUuid, ctx, env) : Promise.resolve([]),
+            wantVpnGate ? fetchVpnGateNodes(ctx, { deadlineMs: 5000 }, env) : Promise.resolve([]),
+          ]);
           const seen = new Set(nodes.map(n => n.name));
           for (const n of extra) if (!seen.has(n.name)) { nodes.push(n); seen.add(n.name); }
-        }
-        if (authed && !wantBase64 && url.searchParams.get('vpngate') !== '0') {
-          const jp = await fetchVpnGateNodes();
-          jp.forEach(n => nodes.push(n));
+          (wantChain ? chainifyJp(jp) : jp).forEach(n => nodes.push(n));
+          // Prewarm this colo's JP cache on ordinary imports so a
+          // following ?vpngate=1 import is instant (no-op when fresh).
+          if (!wantVpnGate) background(ctx, fetchVpnGateNodes(ctx, null, env));
         }
         if (wantBase64) {
           const links = nodes.filter(n => n.uuid).map(n => vlessLink(n.uuid, n.server || host, n.wsPath, n.name)).join('\n');
@@ -391,6 +560,7 @@ export default {
         }
         return yamlResponse(clashYaml(nodes, {
           groups: authed,
+          chain: wantChain,
           cfip: url.searchParams.get('cfip') || '',
         }));
       }
@@ -401,7 +571,7 @@ export default {
         const given = path.slice('/vpngate/api/sub'.length).replace(/^\//, '').replace(/\.yaml$/, '')
           || url.searchParams.get('token');
         if (!subToken || given !== subToken) return new Response('Not Found', { status: 404 });
-        const jp = await fetchVpnGateNodes();
+        const jp = await fetchVpnGateNodes(ctx, null, env);
         if (!jp.length) return new Response('No JP nodes right now', { status: 503 });
         return yamlResponse(clashYaml(jp, { groups: true }));
       }
@@ -506,6 +676,12 @@ export default {
   async scheduled(event, env, ctx) {
     const urls = [...Object.values(REGIONS).map(r => r.upstream)];
     if (miamiAlive()) urls.push(MIAMI_UPSTREAM);
-    ctx.waitUntil(Promise.all(urls.map(u => fetch(u, { method: 'GET' }).catch(() => null))));
+    const jobs = urls.map(u => fetch(u, { method: 'GET' }).catch(() => null));
+    // Prewarm subscription snapshots so imports never pay cold cost
+    // (SWR refresh only actually rebuilds when stale/missing).
+    jobs.push(fetchVpnGateNodes(ctx, null, env).catch(() => null));
+    const jiedianUuid = (env.JIEDIAN_UUID || '').trim().toLowerCase();
+    if (jiedianUuid) jobs.push(fetchJiedianNodes(jiedianUuid, ctx, env).catch(() => null));
+    ctx.waitUntil(Promise.all(jobs));
   },
 };
