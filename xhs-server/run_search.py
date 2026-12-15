@@ -28,6 +28,24 @@ if not cookies:
 BASE = os.path.dirname(os.path.abspath(__file__))
 MEDIA = os.path.join(BASE, "datas", "media_datas")
 
+# P0 2026-12-14 risk-control: jitter start (only lengthens), cap count<=36, queue>240 skip afternoon
+import random as _rnd, time as _time
+if not os.environ.get("XHS_NO_JITTER"):
+    _j=_rnd.uniform(0,600); print(f"JITTER sleep {_j:.0f}s",flush=True); _time.sleep(_j)
+def _queue_images():
+    try: pushed=set(json.load(open(os.path.join(BASE,".pushed.json"),encoding="utf-8")))
+    except Exception: pushed=set()
+    n=0
+    for root,dirs,files in os.walk(MEDIA):
+        if root in pushed: continue
+        n+=sum(1 for f in files if os.path.splitext(f)[1].lower() in (".jpg",".jpeg",".png",".webp"))
+    return n
+if _time.localtime().tm_hour>=14:
+    _q=_queue_images(); print(f"QUEUE unpushed images={_q}",flush=True)
+    if _q>240:
+        print("SKIP afternoon search: queue>240, protect cookie",flush=True); sys.exit(0)
+
+
 
 def _default_count():
     # 2026-12-04: 服务器 crontab 模式下，条数读 search_count.conf（文件里只有一个数字），
@@ -39,7 +57,7 @@ def _default_count():
         return 21
 
 
-count = int(sys.argv[1]) if len(sys.argv) > 1 else _default_count()
+count = min(36, int(sys.argv[1]) if len(sys.argv) > 1 else _default_count())  # P0 cap 36, never increase
 STATE_FILE = os.path.join(BASE, "keyword_state.json")
 DEFAULT_ROTATION = ["瑜伽裤穿搭", "健身穿搭", "美女", "黑色穿搭", "韩系穿搭", "旗袍", "智性穿搭", "民族美学", "连衣裙穿搭", "街拍", "瑜伽穿搭", "白色穿搭", "日系穿搭", "吊带裙穿搭", "性感辣妹", "跑步穿搭", "复古穿搭", "法式穿搭", "约会穿搭", "通勤穿搭", "旅行穿搭", "美女穿搭", "高跟鞋穿搭", "港风", "御姐", "气质美女", "姐感穿搭", "东方美气质", "轻熟女", "森系", "辣妹", "氛围感美女", "镜子自拍", "纯欲风", "碎花裙", "包臀裙", "古风", "氛围感人像", "胶片写真", "新中式穿搭", "港风美女", "韩国女星", "韩系写真"]
 keyword = sys.argv[2] if len(sys.argv) > 2 else None

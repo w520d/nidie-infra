@@ -47,6 +47,26 @@ SEEN_URLS = os.path.join(BASE, "seen_urls.json")
 ACCOUNTS_FILE = os.path.join(BASE, "accounts.json")
 ACCOUNT_STATE = os.path.join(BASE, "account_state.json")
 
+# P0 2026-12-14: circuit breaker - 2 consecutive LOGIN_EXPIRED -> pause 24h, no platform requests while paused
+CB_STATE=os.path.join(BASE,".circuit_breaker.json")
+def _cb_load():
+    try: return json.load(open(CB_STATE,encoding="utf-8"))
+    except Exception: return {"failures":0,"pause_until":0}
+def _cb_save(st):
+    tmp=CB_STATE+".tmp"; json.dump(st,open(tmp,"w",encoding="utf-8")); os.replace(tmp,CB_STATE)
+def _cb_paused():
+    st=_cb_load()
+    if time.time()<float(st.get("pause_until") or 0):
+        print(f"PAUSED_NEED_COOKIE: until {time.strftime('%Y-%m-%d %H:%M',time.localtime(st['pause_until']))}, skip platform requests",flush=True); return True
+    return False
+def _cb_fail():
+    st=_cb_load(); st["failures"]=int(st.get("failures") or 0)+1
+    if st["failures"]>=2: st["pause_until"]=time.time()+86400
+    _cb_save(st); print(f"CIRCUIT_BREAKER failures={st['failures']} pause_until={st.get('pause_until')}",flush=True)
+def _cb_ok():
+    _cb_save({"failures":0,"pause_until":0})
+
+
 load_dotenv(os.path.join(BASE, ".env"))
 SUB = os.getenv("WEIBO_SUB", "")
 SUBP = os.getenv("WEIBO_SUBP", "")
@@ -327,6 +347,8 @@ def _next_account():
 
 
 def main():
+    if _cb_paused():
+        return
     if not SUB:
         print("SEARCH_FAIL: no WEIBO_SUB in .env", flush=True)
         return
@@ -346,6 +368,7 @@ def main():
             if posts is None:
                 print(f"SEARCH_FAIL: {status}", flush=True)
                 print("失效" if status == "LOGIN_EXPIRED" else "SEARCH_FAIL", flush=True)
+                _cb_fail() if status == "LOGIN_EXPIRED" else None
                 return
             print(f"  主页第 1 页：{len(posts)} 条", flush=True)
             with_pics = [p for p in posts if isinstance(p, dict) and p.get("pics")]
@@ -359,7 +382,7 @@ def main():
                     wp2 = [p for p in posts2 if isinstance(p, dict) and p.get("pics")]
                     _download_posts(wp2[:count], count)
                 elif status2 == "LOGIN_EXPIRED":
-                    print("失效", flush=True)
+                    print("失效", flush=True); _cb_fail()
                     return
             if slot == 0:
                 time.sleep(random.uniform(3, 6))
@@ -386,7 +409,9 @@ def _keyword_round(keyword, count):
         if posts is None:
             print(f"SEARCH_FAIL: {status} (page {page})", flush=True)
             print("失效" if status == "LOGIN_EXPIRED" else "SEARCH_FAIL", flush=True)
+            _cb_fail() if status == "LOGIN_EXPIRED" else None
             return
+        _cb_ok()
         got_posts.extend(posts)
         print(f"  page {page}: {len(posts)} 条", flush=True)
         if not posts:
