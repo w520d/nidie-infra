@@ -252,6 +252,43 @@ def _send_fp(path, chunk_bytes):
     except Exception:
         return open(path, "rb"), os.path.basename(path)
 
+SECOND_CHAT_ID = cfg.get("second_chat_id", -1005883484576)  # public channel t.me/mingyuetuji (2026-12-16 dual push)
+
+def _send_second(chunk, media, chunk_bytes):
+    """Mirror a successful primary album to the public channel.
+    Failure only logs; dedup state is driven by primary success only."""
+    if not SECOND_CHAT_ID or str(SECOND_CHAT_ID) == str(CHAT_ID):
+        return
+    files = {}
+    fps = []
+    try:
+        for i, path in enumerate(chunk):
+            if not os.path.exists(path):
+                continue
+            fp, send_name = _send_fp(path, chunk_bytes)
+            fps.append(fp)
+            files[f"p{i}"] = (send_name, fp)
+        if not files:
+            return
+        url = RELAY_URL if RELAY_URL else f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup"
+        headers = {"X-Push-Key": PUSH_KEY} if PUSH_KEY else {}
+        r = requests.post(url, data={"chat_id": SECOND_CHAT_ID, "media": json.dumps(media)},
+                          files=files, headers=headers, timeout=60)
+        j = r.json()
+        if j.get("ok"):
+            _mids = [m.get("message_id") for m in (j.get("result") or []) if isinstance(m, dict)]
+            print(f"    SECOND_MSG_IDS {_mids}", flush=True)
+        else:
+            print(f"  SECOND_FAIL {j}", flush=True)
+    except Exception as e:
+        print(f"  SECOND_ERR {e}", flush=True)
+    finally:
+        for fp in fps:
+            try:
+                fp.close()
+            except Exception:
+                pass
+
 def send_album(folder, imgs, _retry=0):
     """一个笔记发成一个相册；超过10张分多组。返回成功张数。"""
     author = os.path.basename(os.path.dirname(folder)).split("_")[0]
@@ -296,6 +333,7 @@ def send_album(folder, imgs, _retry=0):
                 total_ok += len(chunk)
                 _mids=[m.get("message_id") for m in (j.get("result") or []) if isinstance(m,dict)]
                 print(f"    MSG_IDS {_mids} {os.path.basename(folder)[:40]}", flush=True)
+                _send_second(chunk, media, chunk_bytes)
             else:
                 print(f"  FAIL {folder}: {j}", flush=True)
                 if j.get("error_code") == 429:
